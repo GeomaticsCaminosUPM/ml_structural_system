@@ -18,3 +18,9 @@ examples/*/output/*
 
 # Example data, downloaded from the paper repository by run_example.py
 examples/*/data/
+
+# Python and tool caches
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+cache/
