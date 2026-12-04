@@ -9,4 +9,4 @@ Each stage has its own page:
 - [Decision rule](decision-rule.md): how minority classes get predicted at all.
 - [Evaluation and feature importance](evaluation.md): the metrics, the baseline and the assessment.
 
-The method is described in detail in the paper *Estimating building structural systems from footprints: transferability of machine learning models across three Latin American cities*.
+The method is described in detail in the paper *Scaling sparse field surveys of building structural systems to whole cities using footprints and remote sensing*.

@@ -380,9 +380,9 @@ class BaseModelPipeline(ABC):
 
         grid = list(ParameterGrid(self.param_grid)) if self.param_grid else [{}]
         total_fits = len(self.cv_strategies) * len(grid) * self.cfg.n_splits
-        # tqdm no-ops pbar.update() (and leaves pbar.n at 0) when disable=True
-        #, exactly the case here whenever this runs unattended, so the
-        # heartbeat log below tracks fit count itself rather than reading it
+        # tqdm no-ops pbar.update() (and leaves pbar.n at 0) when disable=True,
+        # which is the case here whenever this runs unattended, so the
+        # heartbeat log below tracks the fit count itself and does not read it
         # back from pbar.n.
         fits_done = 0
 
@@ -673,7 +673,7 @@ class BaseModelPipeline(ABC):
         # elsewhere in this codebase, which measures agreement *among*
         # several models). Reported for comparability with the remote-sensing
         # building-classification literature, which typically reports overall
-        # accuracy + kappa + TSS rather than macro F1.
+        # accuracy + kappa + TSS, not macro F1.
         cohen_kappa = cohen_kappa_score(y_test, y_pred, labels=all_codes)
         tss_macro = _macro_true_skill_statistic(cm)
 

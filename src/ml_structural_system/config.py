@@ -219,7 +219,7 @@ class ExperimentConfig:
     # *different* experiment's MLflow db, e.g. a small, fast "hp_search"
     # dataset (subsampled per group) whose CV results are reused across
     # several full-size experiments instead of each one re-running its own
-    # grid search. None (the default) keeps the historical behavior: look up
+    # grid search. None (the default) keeps the historical behavior and looks up
     # the best run in this same experiment's own db/experiment_cv. Set via
     # mlflow.hyperparam_db_path (resolved like mlflow.db_path) and, if the
     # other experiment logs under a different name, mlflow.hyperparam_experiment_cv.

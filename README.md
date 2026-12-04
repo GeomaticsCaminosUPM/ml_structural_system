@@ -9,7 +9,7 @@
 
 Predict the structural system of individual buildings from their footprint, their neighbors and a few low-cost attributes such as height. You choose the classes (adobe, reinforced concrete, masonry, steel, or any other) in `config.yaml`.
 
-The library is used in the paper *Estimating building structural systems from footprints: transferability of machine learning models across three Latin American cities*. Its experiments, data and figures are in [ml_structural_system_paper](https://github.com/GeomaticsCaminosUPM/ml_structural_system_paper), and its results can be explored with maps in a [Google Colab notebook](https://colab.research.google.com/github/GeomaticsCaminosUPM/ml_structural_system_paper/blob/main/paper_results.ipynb).
+The library is used in the paper *Scaling sparse field surveys of building structural systems to whole cities using footprints and remote sensing*. Its experiments, data and figures are in [ml_structural_system_paper](https://github.com/GeomaticsCaminosUPM/ml_structural_system_paper), and its results can be explored with maps in a [Google Colab notebook](https://colab.research.google.com/github/GeomaticsCaminosUPM/ml_structural_system_paper/blob/main/paper_results.ipynb).
 
 ![Maps](examples/ensanche_quisquella/output/maps.jpg)
 
@@ -75,7 +75,7 @@ uv run python examples/ensanche_quisquella/run_example.py
 
 ## Documentation
 
-[geomaticscaminosupm.github.io/ml_structural_system](https://geomaticscaminosupm.github.io/ml_structural_system/) covers the example, the configuration, how the method works and the API, plus a map of the paper's results. To preview it locally: `uv run mkdocs serve`.
+[geomaticscaminosupm.github.io/ml_structural_system](https://geomaticscaminosupm.github.io/ml_structural_system/) covers the example, the configuration, how the method works and the API, plus a map of the paper's results. To preview it locally, run `uv run mkdocs serve`.
 
 ## Tests
 

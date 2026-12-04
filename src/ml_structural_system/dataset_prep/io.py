@@ -297,8 +297,8 @@ def load_tabular_source(
                     raw_path, frame.crs, target_crs,
                 )
                 frame = frame.to_crs(target_crs)
-        # Tags every row with the source file's stem (e.g. "district_a"), always
-        #, even for a single source, so downstream code can split/report
+        # Tags every row with the source file's stem (e.g. "district_a"), always,
+        # even for a single source, so downstream code can split/report
         # per-dataset without callers having to configure anything extra.
         # Skipped if a "dataset" column already exists: reloading an
         # already-split train_df.gpkg/test_df.gpkg (e.g. mlss preprocess

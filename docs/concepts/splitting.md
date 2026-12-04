@@ -2,7 +2,7 @@
 
 Several features describe a building's neighbors (contact forces, position in the block), so touching buildings share information. A random building-level split would put neighbors on both sides and overestimate the scores.
 
-**Blocks.** Footprints closer than 5 cm are joined into blocks: the connected components of the "touching" graph. A file without a `block_id` column gets one automatically ([`add_block_ids`][ml_structural_system.dataset_prep.blocks.add_block_ids]).
+**Blocks.** Footprints closer than 5 cm are joined into blocks, the connected components of the "touching" graph. A file without a `block_id` column gets one automatically ([`add_block_ids`][ml_structural_system.dataset_prep.blocks.add_block_ids]).
 
 **Split.** With `preprocessing.id_col: block_id`, whole blocks go to one partition. Each source file is split separately, stratified by class (and by `preprocessing.group`, if set):
 

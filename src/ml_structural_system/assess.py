@@ -121,7 +121,7 @@ class ModelGeneralizabilityStats:
     cv_mean_f1: float | None
     cv_std_f1: float | None
     test_f1: float | None               # None when y is not provided
-    generalizability_gap: float | None  # test_f1 - cv_mean_f1; None if either missing
+    generalizability_gap: float | None  # test_f1 - cv_mean_f1, None if either is missing
     is_low_generalizability: bool | None
     test_f1_ci: BootstrapCI | None = None
 
@@ -173,7 +173,7 @@ class AssessmentResult:
     sample_agreement: SampleAgreementStats
     global_agreement: GlobalAgreementStats
     generalizability: list[ModelGeneralizabilityStats]
-    cross_model_f1_std: float | None    # std of test F1 across models; None when y missing
+    cross_model_f1_std: float | None    # std of test F1 across models, None when y is missing
     soft_ensemble: SoftEnsembleResult
     sample_dataframe: pd.DataFrame      # per-sample output ready for CSV export
     explainability: ExplainabilityResult | None = None
@@ -393,9 +393,9 @@ def _build_sample_dataframe(
     df["ensemble_pred"] = soft_ensemble.predictions
     if class_names is not None and soft_ensemble.mean_proba.shape[1] == len(class_names):
         # mean_proba is all-zeros (see run()'s no-proba-model fallback)
-        # when no model exposes predict_proba; still written in that case
-        #, a column of exact 0.0s is honest about "no soft-voted
-        # probability available", not a reason to omit the columns and
+        # when no model exposes predict_proba. It is still written in that case,
+        # because a column of exact 0.0s is honest about "no soft-voted
+        # probability available" and omitting the columns would
         # change predictions.csv's shape between runs.
         for i, name in enumerate(class_names):
             df[f"proba_{name}"] = soft_ensemble.mean_proba[:, i]
@@ -510,7 +510,7 @@ def run(
     rng = np.random.default_rng(cfg.random_state)
 
     # y may contain NaN where the label is unknown. Metrics use the known
-    # labels only; y_true keeps its NaN entries in sample_dataframe.
+    # labels only, and y_true keeps its NaN entries in sample_dataframe.
     y_arr: np.ndarray | None = np.asarray(y, dtype=float) if y is not None else None
     y_known_mask: np.ndarray | None = ~np.isnan(y_arr) if y_arr is not None else None
     has_known_labels = bool(y_known_mask.any()) if y_known_mask is not None else False

@@ -431,8 +431,8 @@ def enforce_min_class_size_per_split(
             sub = pooled[pooled[id_col].isin(keys)] if id_col and id_col in pooled.columns else pooled.loc[keys]
             # `sub` was pooled (and reprojected) above to `target_crs`,
             # which need not match `active[name]`'s own CRS (e.g. `pooled`
-            # took its CRS from a different city's district than `name`'s)
-            #, same mismatched-CRS pd.concat issue as `pooled` itself,
+            # took its CRS from a different city's district than `name`'s),
+            # the same mismatched-CRS pd.concat issue as `pooled` itself,
             # one assignment step later.
             dest_crs = getattr(active[name], "crs", None)
             if dest_crs is not None and getattr(sub, "crs", None) not in (None, dest_crs):

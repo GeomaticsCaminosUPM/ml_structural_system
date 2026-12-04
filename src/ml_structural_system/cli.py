@@ -445,7 +445,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sanity_p.add_argument("--no-map", dest="no_map", action="store_true", help="Skip the HTML map.")
     sanity_p.set_defaults(func=_sanity_cmd)
 
-    #, split -----------------------------------------------------------------
+    # split -------------------------------------------------------------------
     split_p = sub.add_parser(
         "split",
         help="Split raw labeled data into train/test per config.yaml's 'preprocessing' section.",
@@ -463,7 +463,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     split_p.set_defaults(func=_split_cmd)
 
-    #, preprocess --------------------------------------------------------------
+    # preprocess ----------------------------------------------------------------
     preprocess_p = sub.add_parser(
         "preprocess",
         help="Fit a preprocessor on raw train/test splits and write preprocessed CSVs.",

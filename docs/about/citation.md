@@ -2,7 +2,7 @@
 
 If you use this package, please cite the paper:
 
-> Sempere-Hernández, J., Ureña-Pliego, M., González-Rodrigo, B., Moya, B., Rodríguez, S., Chinesta, F., Marchamalo-Sacristán, M. *Estimating building structural systems from footprints: transferability of machine learning models across three Latin American cities.* In review.
+> Sempere-Hernández, J., Ureña-Pliego, M., González-Rodrigo, B., Moya, B., Rodríguez, S., Chinesta, F., Marchamalo-Sacristán, M. *Scaling sparse field surveys of building structural systems to whole cities using footprints and remote sensing.* In review.
 
 The full reference will be added here once it is published.
 

@@ -1,6 +1,6 @@
 # Checking labels
 
-Field surveys contain mistakes. A building is a **suspect** when most models agree on a class that differs from its survey label: either the label is wrong, or the models share a blind spot. Both are worth a look.
+Field surveys contain mistakes. A building is a **suspect** when most models agree on a class that differs from its survey label. Either the label is wrong or the models share a blind spot, and both are worth a look.
 
 ```bash
 uv sync --extra sanity        # installs folium, only needed for the map
