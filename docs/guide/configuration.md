@@ -63,6 +63,59 @@ Optional. Adds a cost-sensitive imbalance strategy, and enables `calibration_obj
 | `pessimism_factor` | `3.0` | How much more it costs to predict a class less fragile than the true one |
 | `label_encoding` | | Fixed class-to-code mapping, also used to name the classes in reports |
 
+### Probability and search options
+
+All of these are optional. The defaults reproduce the earlier behavior.
+
+```yaml
+imbalance:
+  strategies: [none, class_weight, smote, smote_tomek, cost_sensitive]
+selection_objective: log_loss
+cv:
+  group_by: spatial_cell
+  cell_size: 500
+decision_rule:
+  fit_on: out_of_fold
+probability_calibration:
+  method: auto
+evaluation:
+  reliability: true
+predict:
+  uncertainty: true
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `imbalance.strategies` | each model's own list | Strategies compared in the search, for every model. Choose from `none`, `class_weight` (inverse frequency), `smote`, `smote_tomek`, `cost_sensitive` (needs `cost_matrix`). The strategy is searched like a hyperparameter. Without this key, boosted models try `none`, `class_weight`, `smote` and `smote_tomek`, the balanced random forest only the first two, and `cost_sensitive` is added when a `cost_matrix` exists |
+| `imbalance.per_model` | | Strategy list per model, for example `LogisticRegression: [none, class_weight]`. Wins over `imbalance.strategies` for that model |
+| `search.mode` | `full` | `full` runs every strategy at every grid point. `two_stage` compares all strategies at one hyperparameter point, then runs the full grid with the winning strategy only |
+| `search.default_point` | `paper` | Point where strategies are compared in `two_stage`. `paper` uses built-in points (CatBoost depth 6, learning rate 0.1, l2 1. XGBoost max depth 6, learning rate 0.1, min child weight 1. RandomForest depth 12, min split 2, `sqrt` features. HistGradientBoosting learning rate 0.1, depth 6, min leaf 10. LogisticRegression C 1). `middle` uses the middle grid point. A dict per model, for example `XGBoost: {max_depth: 6, learning_rate: 0.1, min_child_weight: 1}`, sets it explicitly. It has no effect in `full` mode, which is the default and the paper search |
+| `selection_objective` | `macro_f1` | What ranks strategies and hyperparameters: `macro_f1` (higher is better) or `log_loss` (lower is better, logged as `mean_log_loss`) |
+| `cv.group_by` | `none` | `spatial_cell` keeps buildings of one square cell in the same fold. Any other value is a column of `dataset.train_gpkg`. Needs `train_gpkg` with the same rows as the training split |
+| `cv.cell_size` | `500` | Cell side in metres for `spatial_cell` |
+| `decision_rule.enabled` | `true` | Set `false` to predict the plain argmax, with all divisors 1 |
+| `decision_rule.fit_on` | `validation` | `validation` fits the divisors on the validation split (or a 20 percent holdout of train). `out_of_fold` fits them on out-of-fold predictions of the chosen configuration |
+| `probability_calibration.method` | `none` | `temperature`, `temperature_bias`, `vector` or `auto`. The calibrator is fitted on out-of-fold predictions by log loss. `auto` keeps the kind with the lowest out-of-fold log loss |
+| `evaluation.reliability` | `false` | The test stage also writes `reliability_test.json` and logs log loss, Brier score and ECE |
+| `predict.uncertainty` | `false` | `predict` adds `entropy_<model>` and `margin_<model>` columns |
+| `predict.probabilities` | `false` | `predict` adds one `proba_<model>_<class>` column per class (calibrated) |
+| `predict.priors` | | Class prior correction, see below |
+
+### Class priors at predict
+
+The training class shares are stored with each model as `class_prior_<Model>.json`. Give the class shares of the area to correct for a different distribution:
+
+```yaml
+predict:
+  priors:
+    area: {RC: 0.2, MRC: 0.5, "SL/W": 0.2, "E/I/MUR": 0.1}   # whole area, shares sum to 1
+    polygons: districts.geojson     # optional, columns named after classes hold the shares
+    polygons_crs: EPSG:4326         # only for shapes without a CRS
+  # em: true                        # no shares given, estimate the prior from the predictions
+```
+
+The same structure goes in `mlss predict --priors priors.yaml` (also JSON), `mlss predict --em-priors`, or the `priors` and `em_priors` arguments of `predict`. In Python, `polygons` can also be a GeoDataFrame or a list of `{"geometry": shapely_shape_or_geojson_dict, "shares": {...}}`. Polygons are reprojected to the CRS of the buildings. A file or table without a CRS needs `polygons_crs`. See [Decision rule](../concepts/decision-rule.md).
+
 ## `preprocessing`
 
 | Key | Default | Meaning |
@@ -87,14 +140,33 @@ Optional. Adds a cost-sensitive imbalance strategy, and enables `calibration_obj
 | Key | Default | Meaning |
 |---|---|---|
 | `source` | | One file or a list, split automatically into training, validation and test |
-| `train_source`, `test_source` | | Alternatively, separate training and test areas (transfer to a new area) |
-| `test_size` | `0.2` | Share of labeled buildings for test |
-| `val_size` | | Share of labeled buildings for validation |
+| `train_source`, `test_source`, `val_source` | | Alternatively, separate training, test and validation files (transfer to a new area). See [Data modes](data-modes.md) |
+| `train_size` | | Optional. If set, train, validation and test sizes must add up to 1 |
+| `test_size` | `0.2` | Share of labeled buildings for test. `0` skips the test split |
+| `val_size` | | Share of labeled buildings for validation. `0` or empty skips it |
 | `code_type` | | `costa_rica`, `guatemala` or `dominican_republic`, to derive `code_quality` from `year`. Can be a mapping from file to country |
 | `max_per_group`, `min_per_label` | | Cap the buildings per group and split, keeping at least `min_per_label` (default 5) per class |
+
+Top-level keys also include `fast` (default `false`). Set it to `true` or pass `--fast` to `mlss train` for 3 CV folds and at most 4 grid points per strategy. It is much quicker, but the chosen hyperparameters can differ from the full search used for the paper.
 
 ## Complete example
 
 ```yaml
 --8<-- "examples/ensanche_quisquella/config.yaml"
+```
+
+## One file per city
+
+Provide one separate file per city (or area), each with its own CRS. Distances and areas are computed in metres in a local UTM CRS, and one file gets one CRS, so a file must not mix areas too far apart for one UTM zone. Rule: if the building centroids of a file fall in more than one UTM zone (zone number or hemisphere, no tolerance), a warning names the file and the share of buildings per zone, and the whole file is processed in the zone with most centroids. Distances and areas are then less accurate away from that zone's central meridian, so split the file per city. A file already in a metric projected CRS (a national grid, UTM) is kept in it, Web Mercator and non-metric CRSs use the file's UTM zone. Outputs keep the input CRS. Every file is processed alone, so adding another city never changes the result of the first.
+
+```yaml
+preprocessing:
+  data:
+    train_source: [lima.gpkg, quito.gpkg]   # one file per city
+    test_source: bogota.gpkg
+```
+
+```python
+for city in ["lima", "quito"]:
+    out = predict("config.yaml", f"{city}_new.gpkg")   # one call per city
 ```

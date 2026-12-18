@@ -58,8 +58,7 @@ def test_stratified_split_keeps_blocks_together():
     assert len(train) + len(test) == len(gdf)
 
 
-def test_full_run_and_predict(tmp_path):
-    synthetic().to_file(tmp_path / "buildings.gpkg")
+def _write_config(tmp_path, test_size=0.2, val_size=0.15):
     config = {
         "random_state": 42, "n_splits": 3, "label": "survey_structural_system",
         "dataset": {"train_path": "prep/train_preprocessed.csv", "val_path": "prep/val_preprocessed.csv",
@@ -72,13 +71,27 @@ def test_full_run_and_predict(tmp_path):
             "label_replacements": {"MR": "M"}, "id_col": "block_id",
             "compute_missing_features": False, "feature_columns": FEATURES,
             "ignore_features": ["id", "dataset", "geometry", "block_id"],
-            "data": {"source": "buildings.gpkg", "val_size": 0.15, "test_size": 0.2},
+            "data": {"source": "buildings.gpkg", "val_size": val_size, "test_size": test_size},
         },
     }
+    if not val_size:
+        del config["dataset"]["val_path"], config["dataset"]["val_gpkg"]
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(config))
 
+
+def _mlss(tmp_path, *args):
+    res = subprocess.run([sys.executable, "-m", "ml_structural_system.cli", *args], cwd=tmp_path,
+                         capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr[-3000:]
+    return res
+
+
+def test_full_run_and_predict(tmp_path):
+    synthetic().to_file(tmp_path / "buildings.gpkg")
+    _write_config(tmp_path)
+
     def mlss(*args):
-        subprocess.run([sys.executable, "-m", "ml_structural_system.cli", *args], cwd=tmp_path, check=True)
+        _mlss(tmp_path, *args)
 
     mlss("split", "--config", "config.yaml", "--output-dir", "splits")
     mlss("preprocess", "--config", "config.yaml", "--input-dir", "splits", "--output-dir", "prep")
@@ -91,3 +104,36 @@ def test_full_run_and_predict(tmp_path):
     assert len(out) == 240
     truth = out["survey_structural_system"].replace({"MR": "M"})
     assert (out["pred_LogisticRegression"] == truth).mean() > 0.9
+
+
+@pytest.mark.parametrize("val_size", [0.15, 0])
+def test_zero_test_size(tmp_path, val_size):
+    synthetic().to_file(tmp_path / "buildings.gpkg")
+    _write_config(tmp_path, test_size=0, val_size=val_size)
+    _mlss(tmp_path, "split", "--config", "config.yaml", "--output-dir", "splits")
+    _mlss(tmp_path, "preprocess", "--config", "config.yaml", "--input-dir", "splits", "--output-dir", "prep")
+    assert len(pd.read_csv(tmp_path / "prep" / "test_preprocessed.csv")) == 0
+    assert len(pd.read_csv(tmp_path / "prep" / "train_preprocessed.csv")) > 0
+    _mlss(tmp_path, "train", "--config", "config.yaml")
+    out = _mlss(tmp_path, "test", "--config", "config.yaml")
+    assert "no test" in (out.stdout + out.stderr).lower()
+
+    from ml_structural_system.predict import predict
+
+    res = predict(tmp_path / "config.yaml", tmp_path / "buildings.gpkg")
+    assert len(res) == 240
+
+
+def test_unlabelled_rows_are_predicted_after_training(tmp_path):
+    gdf = synthetic()
+    gdf.loc[gdf.index[:20], "survey_structural_system"] = None
+    gdf.to_file(tmp_path / "buildings.gpkg")
+    _write_config(tmp_path, test_size=0.2, val_size=0.15)
+    _mlss(tmp_path, "split", "--config", "config.yaml", "--output-dir", "splits")
+    _mlss(tmp_path, "preprocess", "--config", "config.yaml", "--input-dir", "splits", "--output-dir", "prep")
+    _mlss(tmp_path, "--quiet", "train", "--fast", "--config", "config.yaml")
+    _mlss(tmp_path, "predict", "--config", "config.yaml", "--output", "pred.gpkg")
+    import geopandas as gpd
+
+    pred = gpd.read_file(tmp_path / "pred.gpkg")
+    assert len(pred) == 20 and pred["pred_LogisticRegression"].notna().all()

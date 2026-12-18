@@ -7,6 +7,8 @@ import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
+from .crs import metric_crs
+
 #: Footprints closer than this (in meters) are considered to touch.
 TOUCH_TOLERANCE_M = 0.05
 
@@ -36,8 +38,10 @@ def add_block_ids(
         A copy of ``gdf`` with a string block ID column.
     """
     geoms = gdf.geometry
-    if gdf.crs is not None and gdf.crs.is_geographic:
-        geoms = geoms.to_crs(gdf.estimate_utm_crs())
+    if gdf.crs is not None:
+        work = metric_crs(gdf)
+        if work != gdf.crs:
+            geoms = geoms.to_crs(work)
     geoms = geoms.reset_index(drop=True)
     left, right = geoms.sindex.query(geoms.buffer(tolerance), predicate="intersects")
     n = len(geoms)

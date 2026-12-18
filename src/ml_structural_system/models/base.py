@@ -6,12 +6,11 @@ final refit with threshold tuning, and evaluation on the test split.
 
 from __future__ import annotations
 
+import json
 import logging
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Iterable
-
-from sklearn.base import BaseEstimator
 
 import joblib
 import mlflow
@@ -19,17 +18,59 @@ import numpy as np
 import pandas as pd
 from imblearn.combine import SMOTETomek
 from imblearn.over_sampling import SMOTE
+from sklearn.base import BaseEstimator
 from sklearn.metrics import (
-    accuracy_score, classification_report, cohen_kappa_score, confusion_matrix, f1_score,
+    accuracy_score,
+    classification_report,
+    cohen_kappa_score,
+    confusion_matrix,
+    f1_score,
 )
-from sklearn.model_selection import ParameterGrid, StratifiedKFold, train_test_split
+from sklearn.model_selection import (
+    ParameterGrid,
+    StratifiedGroupKFold,
+    StratifiedKFold,
+    train_test_split,
+)
 from tqdm.auto import tqdm
 
 from ..config import ExperimentConfig
 from ..mlflow_utils import cast_params, extract_params, get_best_run
+from ..priors import save_train_prior, training_shares
+from ..probability import (
+    apply_calibrator,
+    choose_calibrator,
+    fit_divisors,
+    log_loss_of,
+    reliability_metrics,
+    load_calibrator,
+    save_calibrator,
+)
 from ..progress import bar_disabled
 
 logger = logging.getLogger(__name__)
+
+FAST_N_SPLITS = 3
+FAST_MAX_GRID = 4
+
+#: Every imbalance strategy a config can request with ``imbalance.strategies``.
+#: "baseline" is the name of "none" (no resampling and no weights).
+PAPER_DEFAULT_POINTS: dict[str, dict] = {
+    "CatBoost": {"depth": 6, "learning_rate": 0.1, "l2_leaf_reg": 1},
+    "XGBoost": {"max_depth": 6, "learning_rate": 0.1, "min_child_weight": 1, "subsample": 0.8,
+                "colsample_bytree": 0.8},
+    "RandomForest": {"max_depth": 12, "min_samples_split": 2, "max_features": "sqrt"},
+    "HistGradientBoosting": {"learning_rate": 0.1, "max_depth": 6, "min_samples_leaf": 10},
+    "LogisticRegression": {"C": 1.0},
+}
+
+STRATEGY_DEFS: dict[str, dict] = {
+    "baseline": {"resampler": None, "use_class_weight": False},
+    "class_weight": {"resampler": None, "use_class_weight": True},
+    "smote": {"resampler": "smote", "use_class_weight": False},
+    "smote_tomek": {"resampler": "smote_tomek", "use_class_weight": False},
+    "cost_sensitive": {"resampler": None, "use_class_weight": False, "use_cost_weight": True},
+}
 
 
 def _macro_true_skill_statistic(cm: np.ndarray) -> float:
@@ -110,11 +151,13 @@ class BaseModelPipeline(ABC):
         mlflow.set_tracking_uri(cfg.mlflow_tracking_uri)
         if cfg.cost_matrix is not None:
             self.cv_strategies = dict(self.cv_strategies)
-            self.cv_strategies["cost_sensitive"] = {
-                "resampler": None,
-                "use_class_weight": False,
-                "use_cost_weight": True,
-            }
+            self.cv_strategies["cost_sensitive"] = dict(STRATEGY_DEFS["cost_sensitive"])
+        per_model = (cfg.imbalance_per_model or {}).get(self.model_type)
+        if per_model:
+            self.cv_strategies = {name: dict(STRATEGY_DEFS[name]) for name in per_model}
+        elif cfg.imbalance_strategies is not None:
+            # The config list replaces the model's own list, for every model.
+            self.cv_strategies = {name: dict(STRATEGY_DEFS[name]) for name in cfg.imbalance_strategies}
 
     # ------------------------------------------------------------------
     # Model-specific hooks
@@ -206,12 +249,16 @@ class BaseModelPipeline(ABC):
         """Return the path where the final refit model is saved and loaded."""
         return self.work_dir / f"model_final_{self.model_type}.pkl"
 
+    def _calibrator_path(self) -> Path:
+        """Return the path where the probability calibrator is saved and loaded."""
+        return self.work_dir / f"calibrator_{self.model_type}.json"
+
     def _thresholds_path(self) -> Path:
         """Return the path where the tuned per-class thresholds are saved and loaded."""
         return self.work_dir / f"thresholds_{self.model_type}.npy"
 
     def _optimize_thresholds(
-        self, model: Any, x_cal: pd.DataFrame, y_cal: pd.Series
+        self, model: Any, x_cal: pd.DataFrame, y_cal: pd.Series,
     ) -> np.ndarray:
         """Tune per-class probability divisors on a calibration split.
 
@@ -229,42 +276,70 @@ class BaseModelPipeline(ABC):
         Returns:
             Array of one divisor per class.
         """
-        proba = model.predict_proba(x_cal)
-        y_arr = y_cal.values
-        n_classes = proba.shape[1]
-
+        proba = self._full_proba(model, x_cal)
         cost_matrix = (
             self.cfg.cost_matrix.build_matrix(self.cfg.class_names)  # type: ignore[arg-type]
             if self.cfg.cost_matrix is not None
             and self.cfg.calibration_objective != "f1_macro"
             else None
         )
+        return fit_divisors(proba, np.asarray(y_cal), cost_matrix)
 
-        def score(t: np.ndarray) -> float:
-            adjusted = proba / t
-            y_pred = adjusted.argmax(axis=1)
-            if cost_matrix is not None:
-                return float(cost_matrix[y_arr, y_pred].mean())
-            return -float(f1_score(y_arr, y_pred, average="macro", zero_division=0))
+    def _full_proba(self, model: Any, x: pd.DataFrame) -> np.ndarray:
+        """Return ``predict_proba`` with one column per class code.
 
-        # Log-spaced grid: 0.05 (very eager to predict class) → 5.0 (very reluctant)
-        grid = np.exp(np.linspace(np.log(0.05), np.log(5.0), 120))
-        thresholds = np.ones(n_classes)
+        A fold can miss a class, so the model's columns are placed by
+        ``classes_`` and the rest get a tiny probability.
+        """
+        proba = model.predict_proba(x)
+        n_classes = len(self.cfg.class_names)  # type: ignore[arg-type]
+        if proba.shape[1] == n_classes:
+            return proba
+        out = np.full((len(proba), n_classes), 1e-9)
+        out[:, np.asarray(model.classes_, dtype=int)] = proba
+        return out / out.sum(axis=1, keepdims=True)
 
-        for _ in range(2):  # two passes of coordinate descent
-            for k in range(n_classes):
-                best_t = thresholds[k]
-                best_s = score(thresholds)
-                for t in grid:
-                    trial = thresholds.copy()
-                    trial[k] = t
-                    s = score(trial)
-                    if s < best_s:
-                        best_s = s
-                        best_t = t
-                thresholds[k] = best_t
+    def _effective_splits(self) -> int:
+        """Number of CV folds, reduced in fast mode."""
+        n = self.cfg.n_splits
+        return min(n, FAST_N_SPLITS) if self.cfg.fast else n
 
-        return thresholds
+    def _cv_splits(self, x: pd.DataFrame, y: pd.Series, groups: np.ndarray | None, n_splits: int):
+        """Return the fold index pairs, stratified and grouped when ``groups`` is given."""
+        if groups is None:
+            return list(StratifiedKFold(
+                n_splits=n_splits, shuffle=True, random_state=self.cfg.random_state).split(x, y))
+        return list(StratifiedGroupKFold(
+            n_splits=n_splits, shuffle=True, random_state=self.cfg.random_state).split(x, y, groups))
+
+    def _oof_probabilities(
+        self, x: pd.DataFrame, y: pd.Series, groups: np.ndarray | None,
+        params: dict[str, Any], strategy_name: str,
+    ) -> np.ndarray:
+        """Return out-of-fold probabilities of the chosen configuration.
+
+        Every row is predicted by a model that did not see it, with the same
+        strategy and fold design as the search.
+        """
+        strategy = self.cv_strategies.get(strategy_name, STRATEGY_DEFS["baseline"])
+        use_cost = strategy.get("use_cost_weight", False) and self.cfg.cost_matrix is not None
+        proba = np.zeros((len(x), len(self.cfg.class_names)))  # type: ignore[arg-type]
+        for tr, va in self._cv_splits(x, y, groups, self._effective_splits()):
+            x_tr, y_tr = x.iloc[tr], y.iloc[tr]
+            if use_cost:
+                cw = self.cfg.cost_matrix.class_weights(self.cfg.class_names)  # type: ignore[union-attr,arg-type]
+            elif strategy["use_class_weight"]:
+                cw = self.class_weights(y_tr)
+            else:
+                cw = None
+            model = self.build_model(params, class_weight=cw)
+            fitted, *_ = self._fit_fold(
+                x_tr, y_tr, x.iloc[va], y.iloc[va], model,
+                resampler=strategy["resampler"], use_class_weight=strategy["use_class_weight"],
+                use_cost_weight=use_cost,
+            )
+            proba[va] = self._full_proba(fitted, x.iloc[va])
+        return proba
 
     def _apply_resampler(
         self,
@@ -363,6 +438,54 @@ class BaseModelPipeline(ABC):
     # Stage 1: cross-validation
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _grid_index(grid: list[dict], default_point: dict | None, params: dict) -> int:
+        """Index of ``params`` in the grid, with the default point prepended when it is not in it."""
+        full = grid if default_point is None or default_point in grid else [default_point, *grid]
+        return full.index(params)
+
+    def _default_point(self, grid: list[dict]) -> dict:
+        """Return the hyperparameter point where the strategies are compared in two-stage search.
+
+        ``search.default_point`` is ``paper`` (built-in point of the model, the
+        one of the reference three-city training), ``middle`` (middle grid
+        point) or a dict ``{Model: {param: value}}``. A model missing from the
+        dict, or with no built-in point, uses the middle grid point.
+        """
+        mode = self.cfg.search_default_point
+        if isinstance(mode, dict):
+            given = mode.get(self.model_type)
+        elif mode == "paper":
+            given = PAPER_DEFAULT_POINTS.get(self.model_type)
+        else:
+            given = None
+        return dict(given) if given else grid[len(grid) // 2]
+
+    def _search_plan(self, grid: list[dict], default_point: dict | None, scores: dict):
+        """Yield ``(strategy_name, params)`` pairs to evaluate.
+
+        The full search yields every strategy at every grid point. The
+        two-stage search yields every strategy at ``default_point``, then reads
+        the finished scores to pick the best strategy and yields the grid for
+        that strategy only. ``scores`` is filled by the caller as runs finish.
+        """
+        if default_point is None:
+            for name in self.cv_strategies:
+                for params in grid:
+                    yield name, params
+            return
+        if default_point not in grid:
+            grid = [default_point, *grid]
+        d_idx = grid.index(default_point)
+        for name in self.cv_strategies:
+            yield name, grid[d_idx]
+        sign = 1 if self.cfg.selection_objective == "log_loss" else -1
+        winner = min(self.cv_strategies, key=lambda n: sign * scores[(n, d_idx)])
+        logger.info("Two-stage search for %s: strategy '%s' wins at the default point.", self.model_type, winner)
+        for i, params in enumerate(grid):
+            if i != d_idx:
+                yield winner, params
+
     def run_cv(self) -> None:
         """Run the cross-validated grid search and log every run to MLflow.
 
@@ -374,12 +497,26 @@ class BaseModelPipeline(ABC):
         mlflow.set_experiment(self.cfg.experiment_cv)
 
         x, y = self.cfg.load_data(split="train")
-        skf = StratifiedKFold(
-            n_splits=self.cfg.n_splits, shuffle=True, random_state=self.cfg.random_state
-        )
-
+        n_splits = self.cfg.n_splits
+        groups = self.cfg.cv_groups()
         grid = list(ParameterGrid(self.param_grid)) if self.param_grid else [{}]
-        total_fits = len(self.cv_strategies) * len(grid) * self.cfg.n_splits
+        if self.cfg.fast:
+            n_splits = min(n_splits, FAST_N_SPLITS)
+            if len(grid) > FAST_MAX_GRID:
+                picks = np.linspace(0, len(grid) - 1, FAST_MAX_GRID).round().astype(int)
+                grid = [grid[i] for i in picks]
+            logger.info("Fast mode: %d CV folds, %d grid point(s) per strategy.", n_splits, len(grid))
+        folds = self._cv_splits(x, y, groups, n_splits)
+        use_log_loss = self.cfg.selection_objective == "log_loss"
+        two_stage = self.cfg.search_mode == "two_stage"
+        default_point = self._default_point(grid) if two_stage else None
+        if two_stage:
+            total_fits = (len(self.cv_strategies) + len(grid) - 1) * n_splits
+        else:
+            total_fits = len(self.cv_strategies) * len(grid) * n_splits
+        scores: dict[tuple[str, int], float] = {}
+        plan = self._search_plan(grid, default_point, scores)
+        logger.info("%s CV: %d fits.", self.model_type, total_fits)
         # tqdm no-ops pbar.update() (and leaves pbar.n at 0) when disable=True,
         # which is the case here whenever this runs unattended, so the
         # heartbeat log below tracks the fit count itself and does not read it
@@ -387,98 +524,108 @@ class BaseModelPipeline(ABC):
         fits_done = 0
 
         with tqdm(total=total_fits, desc=f"{self.model_type} CV", unit="fit", disable=bar_disabled()) as pbar:
-            for strategy_name, strategy in self.cv_strategies.items():
-                for grid_params in grid:
-                    run_name = f"{self.model_type}_{strategy_name}_{grid_params}"
-                    with mlflow.start_run(run_name=run_name):
-                        mlflow.log_param("model_type", self.model_type)
-                        mlflow.log_param("strategy", strategy_name)
-                        mlflow.log_params(grid_params)
+            for strategy_name, grid_params in plan:
+                strategy = self.cv_strategies[strategy_name]
+                run_name = f"{self.model_type}_{strategy_name}_{grid_params}"
+                with mlflow.start_run(run_name=run_name):
+                    mlflow.log_param("model_type", self.model_type)
+                    mlflow.log_param("strategy", strategy_name)
+                    mlflow.log_params(grid_params)
 
-                        f1_scores: list[float] = []
-                        acc_scores: list[float] = []
-                        f1_per_class_folds: list[np.ndarray] = []
-                        best_iters: list[int] = []
+                    f1_scores: list[float] = []
+                    acc_scores: list[float] = []
+                    f1_per_class_folds: list[np.ndarray] = []
+                    best_iters: list[int] = []
+                    loss_scores: list[float] = []
 
-                        use_cost_weight = strategy.get("use_cost_weight", False)
+                    use_cost_weight = strategy.get("use_cost_weight", False)
 
-                        for fold, (tr_idx, val_idx) in enumerate(skf.split(x, y), start=1):
-                            x_train, x_val = x.iloc[tr_idx], x.iloc[val_idx]
-                            y_train, y_val = y.iloc[tr_idx], y.iloc[val_idx]
+                    for fold, (tr_idx, val_idx) in enumerate(folds, start=1):
+                        x_train, x_val = x.iloc[tr_idx], x.iloc[val_idx]
+                        y_train, y_val = y.iloc[tr_idx], y.iloc[val_idx]
 
-                            if use_cost_weight and self.cfg.cost_matrix is not None:
-                                class_weight = self.cfg.cost_matrix.class_weights(
-                                    self.cfg.class_names  # type: ignore[arg-type]
-                                )
-                            elif strategy["use_class_weight"]:
-                                class_weight = self.class_weights(y_train)
-                            else:
-                                class_weight = None
-
-                            model = self.build_model(grid_params, class_weight=class_weight)
-
-                            pbar.set_postfix(
-                                strategy=strategy_name,
-                                fold=f"{fold}/{self.cfg.n_splits}",
-                                status="fitting",
+                        if use_cost_weight and self.cfg.cost_matrix is not None:
+                            class_weight = self.cfg.cost_matrix.class_weights(
+                                self.cfg.class_names  # type: ignore[arg-type]
                             )
-                            fitted_model, f1, acc, f1_per_class = self._fit_fold(
-                                x_train,
-                                y_train,
-                                x_val,
-                                y_val,
-                                model,
-                                resampler=strategy["resampler"],
-                                use_class_weight=strategy["use_class_weight"],
-                                use_cost_weight=use_cost_weight,
-                            )
+                        elif strategy["use_class_weight"]:
+                            class_weight = self.class_weights(y_train)
+                        else:
+                            class_weight = None
 
-                            mlflow.log_metric(f"f1_macro_fold_{fold}", f1)
-                            mlflow.log_metric(f"accuracy_fold_{fold}", acc)
-                            for cls_idx, cls_f1 in enumerate(f1_per_class):
-                                mlflow.log_metric(f"f1_class{cls_idx}_fold_{fold}", float(cls_f1))
+                        model = self.build_model(grid_params, class_weight=class_weight)
 
-                            if (
-                                hasattr(fitted_model, "best_iteration_")
-                                and fitted_model.best_iteration_ is not None
-                            ):
-                                best_iters.append(int(fitted_model.best_iteration_))
-
-                            f1_scores.append(f1)
-                            acc_scores.append(acc)
-                            f1_per_class_folds.append(f1_per_class)
-
-                            pbar.set_postfix(
-                                strategy=strategy_name,
-                                fold=f"{fold}/{self.cfg.n_splits}",
-                                f1=f"{f1:.3f}",
-                            )
-                            pbar.update(1)
-                            fits_done += 1
-
-                        if best_iters:
-                            mlflow.log_metric(
-                                "mean_best_iteration",
-                                int(round(np.mean(best_iters))) + 1,
-                            )
-
-                        mlflow.log_metric("mean_f1_macro", float(np.mean(f1_scores)))
-                        mlflow.log_metric("std_f1_macro", float(np.std(f1_scores)))
-                        mlflow.log_metric("mean_acc", float(np.mean(acc_scores)))
-                        # tqdm's own CV bar (pbar above) is disabled outside a
-                        # real terminal (see progress.bar_disabled), this is
-                        # the periodic, single-line progress marker for
-                        # unattended runs, showing which combo just finished
-                        # and the grid search's overall position.
-                        logger.info(
-                            "  [%s] %s %s: mean_f1_macro=%.4f (%d/%d fits done)",
-                            self.model_type, strategy_name, grid_params,
-                            float(np.mean(f1_scores)), fits_done, total_fits,
+                        pbar.set_postfix(
+                            strategy=strategy_name,
+                            fold=f"{fold}/{n_splits}",
+                            status="fitting",
                         )
-                        if f1_per_class_folds:
-                            mean_per_class = np.mean(f1_per_class_folds, axis=0)
-                            for cls_idx, cls_mean in enumerate(mean_per_class):
-                                mlflow.log_metric(f"mean_f1_class{cls_idx}", float(cls_mean))
+                        fitted_model, f1, acc, f1_per_class = self._fit_fold(
+                            x_train,
+                            y_train,
+                            x_val,
+                            y_val,
+                            model,
+                            resampler=strategy["resampler"],
+                            use_class_weight=strategy["use_class_weight"],
+                            use_cost_weight=use_cost_weight,
+                        )
+
+                        mlflow.log_metric(f"f1_macro_fold_{fold}", f1)
+                        mlflow.log_metric(f"accuracy_fold_{fold}", acc)
+                        if use_log_loss:
+                            fold_loss = log_loss_of(
+                                self._full_proba(fitted_model, x_val), y_val.to_numpy())
+                            loss_scores.append(fold_loss)
+                            mlflow.log_metric(f"log_loss_fold_{fold}", fold_loss)
+                        for cls_idx, cls_f1 in enumerate(f1_per_class):
+                            mlflow.log_metric(f"f1_class{cls_idx}_fold_{fold}", float(cls_f1))
+
+                        if (
+                            hasattr(fitted_model, "best_iteration_")
+                            and fitted_model.best_iteration_ is not None
+                        ):
+                            best_iters.append(int(fitted_model.best_iteration_))
+
+                        f1_scores.append(f1)
+                        acc_scores.append(acc)
+                        f1_per_class_folds.append(f1_per_class)
+
+                        pbar.set_postfix(
+                            strategy=strategy_name,
+                            fold=f"{fold}/{n_splits}",
+                            f1=f"{f1:.3f}",
+                        )
+                        pbar.update(1)
+                        fits_done += 1
+
+                    if best_iters:
+                        mlflow.log_metric(
+                            "mean_best_iteration",
+                            int(round(np.mean(best_iters))) + 1,
+                        )
+
+                    mlflow.log_metric("mean_f1_macro", float(np.mean(f1_scores)))
+                    mlflow.log_metric("std_f1_macro", float(np.std(f1_scores)))
+                    mlflow.log_metric("mean_acc", float(np.mean(acc_scores)))
+                    scores[(strategy_name, self._grid_index(grid, default_point, grid_params))] = float(
+                        np.mean(loss_scores) if use_log_loss else np.mean(f1_scores))
+                    if use_log_loss:
+                        mlflow.log_metric("mean_log_loss", float(np.mean(loss_scores)))
+                    # tqdm's own CV bar (pbar above) is disabled outside a
+                    # real terminal (see progress.bar_disabled), this is
+                    # the periodic, single-line progress marker for
+                    # unattended runs, showing which combo just finished
+                    # and the grid search's overall position.
+                    logger.info(
+                        "  [%s] %s %s: mean_f1_macro=%.4f (%d/%d fits done)",
+                        self.model_type, strategy_name, grid_params,
+                        float(np.mean(f1_scores)), fits_done, total_fits,
+                    )
+                    if f1_per_class_folds:
+                        mean_per_class = np.mean(f1_per_class_folds, axis=0)
+                        for cls_idx, cls_mean in enumerate(mean_per_class):
+                            mlflow.log_metric(f"mean_f1_class{cls_idx}", float(cls_mean))
 
     # ------------------------------------------------------------------
     # Stage 2: final refit on full training data
@@ -512,11 +659,11 @@ class BaseModelPipeline(ABC):
             mlflow.set_tracking_uri(self.cfg.hyperparam_tracking_uri)
             hp_experiment = self.cfg.hyperparam_experiment_cv or self.cfg.experiment_cv
             mlflow.set_experiment(hp_experiment)
-            best_run = get_best_run(hp_experiment, self.model_type)
+            best_run = get_best_run(hp_experiment, self.model_type, *self.cfg.selection_metric)
             mlflow.set_tracking_uri(self.cfg.mlflow_tracking_uri)
             mlflow.set_experiment(self.cfg.experiment_cv)
         else:
-            best_run = get_best_run(self.cfg.experiment_cv, self.model_type)
+            best_run = get_best_run(self.cfg.experiment_cv, self.model_type, *self.cfg.selection_metric)
         _raw = best_run.get("metrics.mean_best_iteration")
         self._final_n_estimators: int | None = int(_raw) if _raw is not None else None
         if isinstance(self.param_grid, dict):
@@ -549,34 +696,70 @@ class BaseModelPipeline(ABC):
             x_fit, x_cal, y_fit, y_cal = train_test_split(
                 x, y, test_size=0.2, stratify=y, random_state=self.cfg.random_state
             )
-        x_fit_res, y_fit_res = self._apply_resampler(x_fit, y_fit, resampler)
+        cfg = self.cfg
+        need_oof = cfg.calibration_method != "none" or (
+            cfg.decision_rule_enabled and cfg.divisor_fit_on == "out_of_fold")
+        calibrator = None
+        oof = None
+        if need_oof:
+            groups = cfg.cv_groups()
+            oof = self._oof_probabilities(x, y, groups, best_params, strategy_name)
+            y_arr = y.to_numpy()
+            report = {"before": reliability_metrics(oof, y_arr, cfg.class_names)}
+            calibrator = choose_calibrator(oof, y_arr, cfg.calibration_method)
+            report["calibrator"] = calibrator
+            if calibrator is not None:
+                report["after"] = reliability_metrics(apply_calibrator(oof, calibrator), y_arr, cfg.class_names)
+                logger.info("Calibration for %s: %s, out-of-fold log loss %.4f to %.4f.",
+                            self.model_type, calibrator["kind"], calibrator["log_loss_before"],
+                            calibrator["log_loss"])
+            (self.work_dir / f"calibration_report_{self.model_type}.json").write_text(
+                json.dumps(report, indent=2))
+        save_train_prior(
+            self.work_dir / f"class_prior_{self.model_type}.json",
+            cfg.class_names, training_shares(y, len(cfg.class_names)))  # type: ignore[arg-type]
+        # Always written, so a stale calibrator from an earlier run is never applied.
+        save_calibrator(self._calibrator_path(), calibrator)
 
-        if use_cost_weight and self.cfg.cost_matrix is not None:
-            cw_cal = self.cfg.cost_matrix.class_weights(self.cfg.class_names)  # type: ignore[arg-type]
-        elif use_class_weight:
-            cw_cal = self.class_weights(y_fit_res)
-        else:
-            cw_cal = None
-
-        cal_model = self.build_final_model(best_params, class_weight=cw_cal)
-        cal_fit_kwargs: dict[str, Any] = {}
-        if use_cost_weight and self.cfg.cost_matrix is not None:
-            w = self.sample_weight_for(y_fit_res, cw_cal)
-            if w is not None:
-                cal_fit_kwargs["sample_weight"] = w
-        elif use_class_weight:
-            w = self.sample_weight_for(y_fit_res)
-            if w is not None:
-                cal_fit_kwargs["sample_weight"] = w
-        cal_model.fit(x_fit_res, y_fit_res, **cal_fit_kwargs)
-
-        if hasattr(cal_model, "predict_proba"):
-            thresholds = self._optimize_thresholds(cal_model, x_cal, y_cal)
-            np.save(self._thresholds_path(), thresholds)
-            logger.info(
-                "Calibrated thresholds for %s: %s",
-                self.model_type, np.round(thresholds, 4),
+        if not cfg.decision_rule_enabled:
+            np.save(self._thresholds_path(), np.ones(len(cfg.class_names)))  # type: ignore[arg-type]
+        elif cfg.divisor_fit_on == "out_of_fold":
+            cost_matrix = (
+                cfg.cost_matrix.build_matrix(cfg.class_names)  # type: ignore[arg-type]
+                if cfg.cost_matrix is not None and cfg.calibration_objective != "f1_macro" else None
             )
+            thresholds = fit_divisors(oof, y.to_numpy(), cost_matrix)
+            np.save(self._thresholds_path(), thresholds)
+            logger.info("Divisors for %s from out-of-fold predictions: %s", self.model_type, np.round(thresholds, 4))
+        else:
+            x_fit_res, y_fit_res = self._apply_resampler(x_fit, y_fit, resampler)
+
+            if use_cost_weight and self.cfg.cost_matrix is not None:
+                cw_cal = self.cfg.cost_matrix.class_weights(self.cfg.class_names)  # type: ignore[arg-type]
+            elif use_class_weight:
+                cw_cal = self.class_weights(y_fit_res)
+            else:
+                cw_cal = None
+
+            cal_model = self.build_final_model(best_params, class_weight=cw_cal)
+            cal_fit_kwargs: dict[str, Any] = {}
+            if use_cost_weight and self.cfg.cost_matrix is not None:
+                w = self.sample_weight_for(y_fit_res, cw_cal)
+                if w is not None:
+                    cal_fit_kwargs["sample_weight"] = w
+            elif use_class_weight:
+                w = self.sample_weight_for(y_fit_res)
+                if w is not None:
+                    cal_fit_kwargs["sample_weight"] = w
+            cal_model.fit(x_fit_res, y_fit_res, **cal_fit_kwargs)
+
+            if hasattr(cal_model, "predict_proba"):
+                thresholds = self._optimize_thresholds(cal_model, x_cal, y_cal)
+                np.save(self._thresholds_path(), thresholds)
+                logger.info(
+                    "Calibrated thresholds for %s: %s",
+                    self.model_type, np.round(thresholds, 4),
+                )
 
         # --- Final refit on ALL training data ---
         x_res, y_res = self._apply_resampler(x, y, resampler)
@@ -621,6 +804,8 @@ class BaseModelPipeline(ABC):
             mlflow.log_artifact(str(model_path))
             if self._thresholds_path().exists():
                 mlflow.log_artifact(str(self._thresholds_path()))
+            if self._calibrator_path().exists():
+                mlflow.log_artifact(str(self._calibrator_path()))
 
         return model_path
 
@@ -645,10 +830,13 @@ class BaseModelPipeline(ABC):
         x_test, y_test = self.cfg.load_data(split="test")
 
         thresholds_path = self._thresholds_path()
-        if thresholds_path.exists() and hasattr(model, "predict_proba"):
+        test_proba = None
+        if hasattr(model, "predict_proba"):
+            raw_proba = model.predict_proba(x_test)
+            test_proba = apply_calibrator(raw_proba, load_calibrator(self._calibrator_path()))
+        if thresholds_path.exists() and test_proba is not None:
             thresholds = np.load(thresholds_path)
-            proba = model.predict_proba(x_test)
-            y_pred = (proba / thresholds).argmax(axis=1)
+            y_pred = (raw_proba / thresholds).argmax(axis=1)
             logger.info(
                 "Applied calibrated thresholds for %s: %s",
                 self.model_type, np.round(thresholds, 4),
@@ -686,6 +874,13 @@ class BaseModelPipeline(ABC):
 
         logger.info("Classification report for %s:\n%s", self.model_type, report)
 
+        reliability: dict[str, Any] | None = None
+        if self.cfg.reliability and test_proba is not None:
+            reliability = reliability_metrics(test_proba, np.asarray(y_test), self.cfg.class_names)
+            (self.work_dir / "reliability_test.json").write_text(json.dumps(reliability, indent=2))
+            logger.info("Reliability for %s: log loss %.4f, Brier %.4f, ECE %.4f.", self.model_type,
+                        reliability["log_loss"], reliability["brier_multiclass"], reliability["ece_top_label"])
+
         cm_path = self.work_dir / "confusion_matrix_test.csv"
         report_path = self.work_dir / "classification_report_test.txt"
         pd.DataFrame(cm, index=display_names, columns=display_names).to_csv(cm_path)
@@ -712,6 +907,10 @@ class BaseModelPipeline(ABC):
             mlflow.log_metric("test_tss_macro", tss_macro)
             for key, val in per_class_metrics.items():
                 mlflow.log_metric(key, val)
+            if reliability is not None:
+                mlflow.log_metric("test_log_loss", reliability["log_loss"])
+                mlflow.log_metric("test_brier", reliability["brier_multiclass"])
+                mlflow.log_metric("test_ece_top_label", reliability["ece_top_label"])
             mlflow.log_artifact(str(cm_path))
             mlflow.log_text(report, "classification_report_test.txt")
             if group_path is not None:
@@ -721,6 +920,8 @@ class BaseModelPipeline(ABC):
             "macro_f1": macro_f1, "accuracy": accuracy,
             "cohen_kappa": cohen_kappa, "tss_macro": tss_macro,
             **per_class_metrics,
+            **({"log_loss": reliability["log_loss"], "brier": reliability["brier_multiclass"],
+                "ece_top_label": reliability["ece_top_label"]} if reliability else {}),
         }
 
     def _group_breakdown(

@@ -8,15 +8,15 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import geopandas as gpd
 import pandas as pd
 from sklearn.model_selection import train_test_split
 
-from ..exceptions import ConfigError
 from .config import PreprocessingConfig
 from .io import load_tabular_source, save_tabular
+from .modes import describe_mode, detect_mode
 from .stats import (
     GroupDistributionCheck,
     LabelDistribution,
@@ -51,13 +51,17 @@ def stratified_split(
         df: Data to split.
         label_col: Label column.
         group_col: Group column added to the strata, or ``None``.
-        test_size: Fraction of rows (or IDs) for the test split.
+        test_size: Fraction of rows (or IDs) for the test split. 0 gives an
+            empty test split.
         random_state: Random seed.
         id_col: Column whose rows must stay together, or ``None``.
 
     Returns:
         The train split, the test split and the number of single-row strata.
     """
+    if test_size <= 0:
+        return df, df.iloc[0:0], 0
+
     if id_col is not None and id_col in df.columns:
         representative = df.drop_duplicates(subset=[id_col], keep="first")
         rep_train, _rep_test, n_single = stratified_split(
@@ -360,6 +364,7 @@ class RawSplitResult:
     ordinal_feature_mappings: dict[str, list[str]]
     val_df: gpd.GeoDataFrame | pd.DataFrame | None = None
     val_label_distribution: LabelDistribution | None = None
+    unlabeled_df: gpd.GeoDataFrame | pd.DataFrame | None = None
 
     def summary_text(self) -> str:
         """Render a human-readable summary of the split.
@@ -387,6 +392,8 @@ class RawSplitResult:
         if self.val_df is not None:
             row_counts += f"   Val: {len(self.val_df):,} rows"
         row_counts += f"   Test: {len(self.test_df):,} rows"
+        if self.unlabeled_df is not None:
+            row_counts += f"   Unlabelled (to predict): {len(self.unlabeled_df):,} rows"
         parts.append(row_counts)
         return "\n".join(parts)
 
@@ -416,40 +423,55 @@ def prepare_raw_splits(
             ``test_source`` are set.
         DatasetError: If the data fails validation.
     """
+    mode_letter = detect_mode(cfg)
+    line = describe_mode(cfg)
+    logger.info(line)
+    print(line)
+
+    def load_split(source: Any) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Load a source, set aside its unlabelled rows and apply label replacements."""
+        df = load_tabular_source(
+            cfg.resolve_source(source), cfg.feature_columns, cfg.code_type,
+            label_col=cfg.label, compute_missing_features=cfg.compute_missing_features,
+        )
+        if cfg.label not in df.columns:
+            df[cfg.label] = None
+        unlabeled_mask = df[cfg.label].isna()
+        unlabeled_parts.append(df[unlabeled_mask])
+        labeled = df[~unlabeled_mask].reset_index(drop=True)
+        labeled = apply_label_replacements(labeled, cfg.label, cfg.label_replacements)
+        return drop_unlabeled(labeled, cfg.label), df[unlabeled_mask]
+
+    unlabeled_parts: list[pd.DataFrame] = []
     val_df: pd.DataFrame | None = None
 
     if cfg.train_source is not None and cfg.test_source is not None:
-        train_df = load_tabular_source(
-            cfg.resolve_source(cfg.train_source), cfg.feature_columns, cfg.code_type,
-            label_col=cfg.label, compute_missing_features=cfg.compute_missing_features,
-        )
-        test_df = load_tabular_source(
-            cfg.resolve_source(cfg.test_source), cfg.feature_columns, cfg.code_type,
-            label_col=cfg.label, compute_missing_features=cfg.compute_missing_features,
-        )
-        train_df = apply_label_replacements(train_df, cfg.label, cfg.label_replacements)
-        test_df = apply_label_replacements(test_df, cfg.label, cfg.label_replacements)
-        train_df = drop_unlabeled(train_df, cfg.label)
-        test_df = drop_unlabeled(test_df, cfg.label)
+        train_df, _ = load_split(cfg.train_source)
+        test_df, _ = load_split(cfg.test_source)
+        if cfg.val_source is not None:
+            val_df, _ = load_split(cfg.val_source)
 
         # Validated independently (each side may not carry every category),
         # but the train-derived mapping is the one that matters downstream:
         # preprocess_split() fits the encoder on train_df.
         train_df, ord_map = validate_and_normalize(train_df, cfg)
         test_df, _ = validate_and_normalize(test_df, cfg)
+        if val_df is not None:
+            val_df, _ = validate_and_normalize(val_df, cfg)
 
-        # Judged from the combined train+test(+val, since val comes out of
-        # train below) proportions, there's no single pool to filter
-        # before an internal split here, see drop_rare_labels_across,
-        # then dropped from both, so a class can never end up
+        # Judged from the combined proportions, there is no single pool to
+        # filter before an internal split here, so a class can never end up
         # rare-but-kept on one side and dropped from the other.
-        filtered = drop_rare_labels_across(
-            {"train": train_df, "test": test_df}, cfg.label, cfg.min_class_fraction,
-        )
+        named = {"train": train_df, "test": test_df}
+        if val_df is not None:
+            named["val"] = val_df
+        filtered = drop_rare_labels_across(named, cfg.label, cfg.min_class_fraction)
         train_df, test_df = filtered["train"], filtered["test"]
+        if val_df is not None:
+            val_df = filtered["val"]
 
         n_single = 0
-        if cfg.val_size:
+        if val_df is None and cfg.val_size:
             # Val is carved out of the train_source pool only, per dataset,
             # with no test slice taken from it here (test_size=0), the
             # held-out side of a leave-one-out experiment is entirely test.
@@ -467,23 +489,22 @@ def prepare_raw_splits(
         )
 
         # full_df is only used for label/group distribution stats below, never
-        # written to disk, geometry is dropped before concatenating so a
-        # train_source/test_source CRS mismatch (independently reprojected by
-        # two separate load_tabular_source() calls, e.g. leave-one-out pooling
-        # cities recorded in different national CRSs) can't break this.
+        # written to disk, geometry is dropped before concatenating so a CRS
+        # mismatch between sources can't break this.
         _parts = [train_df, val_df, test_df] if val_df is not None else [train_df, test_df]
         full_df = pd.concat(
             [pd.DataFrame(p).drop(columns=["geometry"], errors="ignore") for p in _parts],
             ignore_index=True,
         )
         mode: Literal["auto-split", "pre-split"] = "pre-split"
-    elif cfg.source is not None:
-        gdf = load_tabular_source(
-            cfg.resolve_source(cfg.source), cfg.feature_columns, cfg.code_type,
-            label_col=cfg.label, compute_missing_features=cfg.compute_missing_features,
-        )
-        gdf = apply_label_replacements(gdf, cfg.label, cfg.label_replacements)
-        gdf = drop_unlabeled(gdf, cfg.label)
+    else:
+        # Modes C and D: one pool split by fractions. Mode D reads the pool
+        # from train_source.
+        gdf, _ = load_split(cfg.source if cfg.source is not None else cfg.train_source)
+        separate_val: pd.DataFrame | None = None
+        if cfg.val_source is not None:
+            separate_val, _ = load_split(cfg.val_source)
+            separate_val, _ = validate_and_normalize(separate_val, cfg)
         gdf, ord_map = validate_and_normalize(gdf, cfg)
 
         # Checked on the full pool, *before* splitting, see
@@ -493,7 +514,7 @@ def prepare_raw_splits(
         gdf = drop_rare_labels(gdf, cfg.label, cfg.min_class_fraction)
 
         effective_test_size = test_size if test_size is not None else cfg.test_size
-        if cfg.val_size:
+        if separate_val is None and cfg.val_size:
             train_df, val_df, test_df, n_single = stratified_split_by_dataset(
                 gdf, cfg.label, cfg.group_col, cfg.val_size, effective_test_size, cfg.seed, cfg.id_col,
             )
@@ -501,15 +522,20 @@ def prepare_raw_splits(
             train_df, test_df, n_single = stratified_split(
                 gdf, cfg.label, cfg.group_col, effective_test_size, cfg.seed, cfg.id_col,
             )
+            val_df = separate_val
         train_df, val_df, test_df = _apply_max_per_group(cfg, train_df, val_df, test_df)
         train_df, val_df, test_df = _apply_min_class_size_per_split(cfg, train_df, val_df, test_df)
         full_df = gdf
         mode = "auto-split"
-    else:
-        raise ConfigError(
-            "preprocessing.data must set either 'source' (+ optional 'test_size') "
-            "or both 'train_source' and 'test_source'."
-        )
+
+    if mode_letter in ("C", "D") and len(test_df) == 0:
+        logger.info("test_size is 0: there is no test split. Evaluation will be skipped.")
+    if val_df is None:
+        logger.info("No validation split. Threshold calibration uses a 20%% holdout of train.")
+    unlabeled_df = _combine_unlabeled(unlabeled_parts)
+    if unlabeled_df is not None:
+        logger.info("%d unlabelled building(s) held out of training. Predict them with 'mlss predict'.",
+                    len(unlabeled_df))
 
     group_checks = check_group_distributions(full_df, train_df, test_df, cfg.group)
 
@@ -528,7 +554,22 @@ def prepare_raw_splits(
         val_label_distribution=(
             LabelDistribution.from_series(val_df[cfg.label]) if val_df is not None else None
         ),
+        unlabeled_df=unlabeled_df,
     )
+
+
+def _combine_unlabeled(parts: list[pd.DataFrame]) -> pd.DataFrame | None:
+    """Concatenate the unlabelled rows of all sources, or return None if there are none."""
+    parts = [p for p in parts if len(p)]
+    if not parts:
+        return None
+    crs = getattr(parts[0], "crs", None)
+    if crs is not None:
+        parts = [p.to_crs(crs) if getattr(p, "crs", None) not in (None, crs) else p for p in parts]
+    out = pd.concat(parts, ignore_index=True)
+    if "geometry" in out.columns:
+        out = gpd.GeoDataFrame(out, geometry="geometry", crs=crs)
+    return out
 
 
 def save_raw_split(split: RawSplitResult, output_dir: str | Path) -> dict[str, Path]:
@@ -547,6 +588,8 @@ def save_raw_split(split: RawSplitResult, output_dir: str | Path) -> dict[str, P
     train_path = save_tabular(split.train_df, output_dir / "train_df")
     test_path = save_tabular(split.test_df, output_dir / "test_df")
     paths = {"train": train_path, "test": test_path}
+    if split.unlabeled_df is not None:
+        paths["unlabeled"] = save_tabular(split.unlabeled_df, output_dir / "unlabeled_df")
     if split.val_df is not None:
         paths["val"] = save_tabular(split.val_df, output_dir / "val_df")
     return paths

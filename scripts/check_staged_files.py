@@ -1,6 +1,6 @@
 """Git pre-commit guard against large files.
 
-- Staged file > 50 MB: always rejected, no override.
+- Staged file > 49 MB: always rejected, no override.
 - Staged file > 10 MB: rejected the first time. Running the *same* commit
   again (same set of large files) is allowed.
 
@@ -17,7 +17,7 @@ from pathlib import Path
 
 MB = 1024 * 1024
 WARN = 10 * MB
-HARD = 50 * MB
+HARD = 49 * MB
 
 
 def _git(*args: str) -> str:
@@ -46,7 +46,7 @@ def main() -> int:
 
     too_big = [b for b in big if b[1] > HARD]
     if too_big:
-        print("COMMIT REJECTED: files over 50 MB are never allowed:", file=sys.stderr)
+        print("COMMIT REJECTED: files over 49 MB are never allowed:", file=sys.stderr)
         for name, size, _ in too_big:
             print(f"  {size / MB:7.1f} MB  {name}", file=sys.stderr)
         print("Unstage them (git restore --staged <file>) and add them to .gitignore, "
@@ -56,7 +56,7 @@ def main() -> int:
     token = hashlib.sha256("\n".join(f"{n}:{s}" for n, _, s in sorted(big)).encode()).hexdigest()
     if ack.exists() and ack.read_text().strip() == token:
         ack.unlink()
-        print("Large files (10-50 MB) allowed: commit confirmed.", file=sys.stderr)
+        print("Large files (10-49 MB) allowed: commit confirmed.", file=sys.stderr)
         return 0
 
     ack.write_text(token)

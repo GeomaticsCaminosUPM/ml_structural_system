@@ -31,3 +31,7 @@ The balanced random forest already under-samples each tree, so it only compares 
 ## Final fit
 
 The selected configuration is refitted on the whole training set. XGBoost and CatBoost use the mean best iteration of the folds, plus one, as their number of trees. The model is saved compressed in `trained_models/<Model>/`.
+
+## Configurable search
+
+`imbalance.strategies` sets the strategies for every model, `selection_objective` switches the ranking from macro F1 to log loss, and `cv.group_by: spatial_cell` makes the folds stratified and grouped by cells of `cv.cell_size` metres (500 by default). See [Configuration](../guide/configuration.md). The defaults keep the search described above.

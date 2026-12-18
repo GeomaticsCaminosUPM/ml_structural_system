@@ -19,6 +19,7 @@ from . import test as test_module
 from . import train as train_module
 from .config import load_config
 from .exceptions import ConfigError, DatasetError, MLStructuralSystemError
+from .progress import set_verbose
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -33,6 +34,7 @@ _DEFAULT_CONFIG = Path("config.yaml")
 def _train_cmd(args: argparse.Namespace) -> int:
     """Handle the ``mlss train`` subcommand."""
     cfg = load_config(args.config)
+    cfg.fast = cfg.fast or getattr(args, "fast", False)
     results = train_module.run(cfg, final_only=getattr(args, "final_only", False))
     failed = [r for r in results if r.status == "failed"]
     for r in failed:
@@ -43,6 +45,7 @@ def _train_cmd(args: argparse.Namespace) -> int:
 def _report_cmd(args: argparse.Namespace) -> int:
     """Handle the ``mlss report`` subcommand."""
     cfg = load_config(args.config)
+    cfg.fast = cfg.fast or getattr(args, "fast", False)
     result = report_module.run(cfg, args.output_dir, final_only=args.final_only)
     failed = [r for r in result.train_results if r.status == "failed"]
     print(f"Report written to {result.output_dir}")
@@ -57,6 +60,19 @@ def _test_cmd(args: argparse.Namespace) -> int:
     for r in failed:
         logger.error("Test failed: %s, %s", r.model_name, r.error)
     return 1 if failed else 0
+
+
+def _predict_cmd(args: argparse.Namespace) -> int:
+    """Handle the ``mlss predict`` subcommand."""
+    from .dataset_prep.io import save_tabular
+    from .predict import predict, unlabeled_path
+
+    data = args.data or [unlabeled_path(args.config)]
+    out = predict(args.config, data, models=args.models, priors=args.priors, em_priors=args.em_priors,
+                  probabilities=True if args.probabilities else None)
+    path = save_tabular(out, args.output.with_suffix(""))
+    print(f"Predicted {len(out):,} buildings. Saved to {path}")
+    return 0
 
 
 def _assess_cmd(args: argparse.Namespace) -> int:
@@ -223,7 +239,7 @@ def _print_summary(result: assess_module.AssessmentResult) -> None:
             if has_test:
                 header += f"  {'Test F1':>7}  {'Gap':>7}  Flag"
             if has_ci:
-                header += f"  CI"
+                header += "  CI"
             print(header)
             for gs in result.generalizability:
                 row = f"  {gs.model_name:<25}"
@@ -337,6 +353,10 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="mlss",
         description="ml_structural_system: split, preprocess, train, test and assess tabular classifiers.",
     )
+    parser.add_argument("--verbose", action="store_true",
+                        help="Show progress bars and per-iteration output (default only in a terminal).")
+    parser.add_argument("--quiet", action="store_true",
+                        help="Hide progress bars. One log line per stage is kept.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     # ---- train ----
@@ -351,6 +371,33 @@ def _build_parser() -> argparse.ArgumentParser:
         "reusing the best CV runs already logged in MLflow.",
     )
     train_p.set_defaults(func=_train_cmd)
+
+    train_p.add_argument(
+        "--fast", action="store_true",
+        help="Fast mode: 3 CV folds and at most 4 grid points per strategy. Faster, "
+             "but the chosen hyperparameters can differ from the full search.",
+    )
+
+    # ---- predict ----
+    predict_p = sub.add_parser(
+        "predict",
+        help="Predict buildings with the trained models. Defaults to the unlabelled rows "
+             "held out by 'mlss split'.",
+    )
+    predict_p.add_argument("--config", type=Path, default=_DEFAULT_CONFIG, help="Path to config.yaml")
+    predict_p.add_argument(
+        "--data", type=Path, nargs="+", default=None,
+        help="Building file(s) in any supported format (default: the unlabelled rows of the split).",
+    )
+    predict_p.add_argument("--models", nargs="+", default=None, help="Models to apply (default: all enabled).")
+    predict_p.add_argument("--output", type=Path, default=Path("predictions.gpkg"),
+                           help="Output file (default: predictions.gpkg, or .csv without geometry).")
+    predict_p.add_argument("--priors", type=Path, default=None,
+                           help="YAML or JSON file with class shares of the area and optional polygons.")
+    predict_p.add_argument("--em-priors", action="store_true",
+                           help="Estimate the class prior from the predictions (EM) when no priors are given.")
+    predict_p.add_argument("--probabilities", action="store_true", help="Add one probability column per class.")
+    predict_p.set_defaults(func=_predict_cmd)
 
     # ---- test ----
     test_p = sub.add_parser("test", help="Evaluate final models on the labeled test split.")
@@ -376,6 +423,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--final-only", action="store_true",
         help="Skip CV and redo only the final refit + threshold calibration.",
     )
+    report_p.add_argument("--fast", action="store_true",
+                          help="Fast mode: 3 CV folds and at most 4 grid points per strategy.")
     report_p.set_defaults(func=_report_cmd)
 
     # ---- assess ----
@@ -501,6 +550,10 @@ def main() -> int:
     """
     parser = _build_parser()
     args = parser.parse_args()
+    if args.verbose and args.quiet:
+        parser.error("--verbose and --quiet cannot be used together.")
+    if args.verbose or args.quiet:
+        set_verbose(args.verbose)
     try:
         return args.func(args)
     except ConfigError as exc:

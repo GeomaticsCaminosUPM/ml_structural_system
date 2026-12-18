@@ -404,7 +404,7 @@ def enforce_min_class_size_per_split(
                 part.to_crs(target_crs) if getattr(part, "crs", None) not in (None, target_crs) else part
                 for part in pooled_parts
             ]
-        pooled = pd.concat(pooled_parts)
+        pooled = pd.concat(pooled_parts).reset_index(drop=True)  # unique labels even if parts repeat them
 
         if id_col and id_col in pooled.columns:
             units = list(pooled[id_col].drop_duplicates().sample(frac=1, random_state=random_state))

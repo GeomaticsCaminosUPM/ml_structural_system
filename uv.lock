@@ -877,7 +877,7 @@ wheels = [
 [[package]]
 name = "footprint-attributes"
 version = "1.1.0"
-source = { git = "https://github.com/GeomaticsCaminosUPM/footprint_attributes?rev=v1.1.1#3abae021807f82a61a4f7c858bddccfbc3ae21c1" }
+source = { git = "https://github.com/GeomaticsCaminosUPM/footprint_attributes?rev=v1.0.0#700b85048b45142a9ac02956f6b2f6f999218020" }
 dependencies = [
     { name = "geopandas" },
     { name = "numpy" },
@@ -1714,7 +1714,7 @@ docs = [
 requires-dist = [
     { name = "catboost", specifier = ">=1.2.7" },
     { name = "folium", marker = "extra == 'sanity'", specifier = ">=0.17" },
-    { name = "footprint-attributes", git = "https://github.com/GeomaticsCaminosUPM/footprint_attributes?rev=v1.1.1" },
+    { name = "footprint-attributes", git = "https://github.com/GeomaticsCaminosUPM/footprint_attributes?rev=v1.0.0" },
     { name = "geopandas", specifier = ">=1.0" },
     { name = "imbalanced-learn", specifier = ">=0.13" },
     { name = "joblib", specifier = ">=1.4" },

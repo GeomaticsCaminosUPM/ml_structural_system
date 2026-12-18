@@ -45,14 +45,15 @@ def cast_params(params: dict[str, Any]) -> dict[str, Any]:
     return {key: safe_cast_param(value) for key, value in params.items()}
 
 
-def get_best_run(experiment_name: str, model_type: str, metric: str = "mean_f1_macro") -> pd.Series:
+def get_best_run(experiment_name: str, model_type: str, metric: str = "mean_f1_macro", ascending: bool = False) -> pd.Series:
     """Return the best finished cross-validation (CV) run for a model type.
 
     Args:
         experiment_name: MLflow experiment to search.
         model_type: Value of the ``model_type`` param to filter runs by.
-        metric: Metric name to rank runs by, highest first. The first column
-            ending with this name is used.
+        metric: Metric name to rank runs by, highest first unless ``ascending``.
+            The first column ending with this name is used.
+        ascending: Rank lowest first, for losses.
 
     Returns:
         The best run as a row of :func:`mlflow.search_runs` output.
@@ -79,7 +80,7 @@ def get_best_run(experiment_name: str, model_type: str, metric: str = "mean_f1_m
             "Check the metric name logged in run_cv()."
         )
 
-    return runs.sort_values(metric_col, ascending=False).iloc[0]
+    return runs.sort_values(metric_col, ascending=ascending).iloc[0]
 
 
 def extract_params(run: pd.Series, allowed_keys: set[str]) -> dict[str, Any]:

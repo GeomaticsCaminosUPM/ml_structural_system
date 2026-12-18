@@ -72,3 +72,11 @@ Needs `uv sync --extra sanity`. See [Checking labels](sanity.md).
 | `--map-output` | `sanity_check.html` | Interactive map |
 | `--no-map` | | Write only the CSV |
 
+
+## Quiet output and fast training
+
+`mlss --quiet train` hides progress bars and keeps one log line per stage. `mlss --verbose train` shows them. By default bars show only when stdout and stderr are both a terminal, so output piped through `tee` or shown in a notebook stays short. `mlss train --fast` runs fewer CV fits.
+
+## Prediction
+
+`mlss predict --config config.yaml [--data FILE...] [--output predictions.gpkg]` applies the trained models. See [Data modes](data-modes.md).

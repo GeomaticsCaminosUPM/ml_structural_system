@@ -12,66 +12,88 @@ from ..exceptions import DatasetError
 from . import code_quality as code_quality_mod
 from . import footprint
 from .blocks import add_block_ids
+from .crs import metric_crs
 
 logger = logging.getLogger(__name__)
 
 
-def clean_geometries(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
-    """Make a GeoDataFrame safe to feed into ``footprint_attributes.run()``.
+ROW_ID_COLUMN = "row_id_original"
+FID_COLUMN = "fid_original"
 
-    Drops rows with missing or empty geometry, explodes multi-part geometries
-    into single polygons, repairs invalid polygons with ``buffer(0)`` and drops
-    whatever is still invalid or not a Polygon.
+
+def rename_fid_column(gdf: gpd.GeoDataFrame | pd.DataFrame) -> gpd.GeoDataFrame | pd.DataFrame:
+    """Rename an existing ``fid`` column to ``fid_original``.
+
+    GeoPackage uses ``fid`` as its feature id, so a ``fid`` column with repeated
+    values (after splitting multi-part geometries) makes saving fail.
 
     Args:
-        gdf: Building footprints.
+        gdf: Data that may have a ``fid`` column.
 
     Returns:
-        A cleaned copy with a fresh index.
+        The data with the column renamed, or unchanged if it has no ``fid``.
     """
-    gdf = gdf.copy()
+    if "fid" not in gdf.columns:
+        return gdf
+    target = FID_COLUMN if FID_COLUMN not in gdf.columns else "fid_original_1"
+    logger.warning("Column 'fid' renamed to '%s' because GeoPackage reserves 'fid' for its own feature id.", target)
+    return gdf.rename(columns={"fid": target})
+
+
+def clean_geometries(gdf: gpd.GeoDataFrame, source: str | None = None) -> gpd.GeoDataFrame:
+    """Repair geometries so ``footprint_attributes`` can use them.
+
+    Rows with missing or empty geometry are dropped. The repair (``make_valid``,
+    splitting multi-part geometries, dropping anything that is not a polygon)
+    runs in meters: in the file's own CRS if that is a metric projected CRS,
+    otherwise in the UTM zone of this file (see ``dataset_prep.crs``). Each
+    file is handled on its own. The result is returned in the input CRS. A ``fid`` column is renamed to ``fid_original``. The column
+    ``row_id_original`` keeps the position of each input row, so split parts
+    can be traced back.
+
+    Args:
+        gdf: Building footprints with a CRS.
+        source: File name used in the multi-zone warning.
+
+    Returns:
+        A cleaned copy in the input CRS with a fresh index.
+
+    Raises:
+        DatasetError: If the data has no CRS.
+    """
+    gdf = rename_fid_column(gdf.copy())
+    if gdf.crs is None:
+        raise DatasetError("The data has no CRS. Set one in the file (for example EPSG:4326).")
+    if ROW_ID_COLUMN not in gdf.columns:
+        gdf[ROW_ID_COLUMN] = range(len(gdf))
 
     missing_mask = gdf.geometry.isna() | gdf.geometry.is_empty
     n_missing = int(missing_mask.sum())
     if n_missing:
         logger.warning("Dropped %d row(s) with missing/empty geometry.", n_missing)
     gdf = gdf[~missing_mask]
+    if gdf.empty:
+        return gdf.reset_index(drop=True)
 
-    multi_mask = gdf.geometry.geom_type.isin(["MultiPolygon", "GeometryCollection"])
-    n_multi = int(multi_mask.sum())
-    if n_multi:
-        logger.info("Exploded %d multi-part geometry row(s) into separate polygons.", n_multi)
-    gdf = gdf.explode(index_parts=False).reset_index(drop=True)
+    input_crs = gdf.crs
+    work_crs = metric_crs(gdf, source=source, warn=True)
+    if work_crs != input_crs:
+        gdf = gdf.to_crs(work_crs)
 
-    invalid_mask = ~gdf.geometry.is_valid
-    n_invalid = int(invalid_mask.sum())
+    n_invalid = int((~gdf.geometry.is_valid).sum())
     if n_invalid:
-        repaired = gdf.loc[invalid_mask, "geometry"].buffer(0)
-        fixable = repaired.is_valid & ~repaired.is_empty & (repaired.geom_type == "Polygon")
-        n_fixed = int(fixable.sum())
-        if n_fixed:
-            gdf.loc[repaired[fixable].index, "geometry"] = repaired[fixable]
-            logger.info(
-                "Repaired %d invalid geometry row(s) with buffer(0).", n_fixed,
-            )
-        if n_invalid - n_fixed:
-            logger.warning(
-                "%d invalid geometry row(s) could not be repaired with buffer(0) "
-                "(still invalid, empty, or no longer a single Polygon afterwards).",
-                n_invalid - n_fixed,
-            )
+        logger.info("Repaired %d invalid geometry row(s) with make_valid.", n_invalid)
+        gdf["geometry"] = gdf.geometry.make_valid()
 
-    nonpoly_mask = ~gdf.geometry.is_valid | ~gdf.geometry.geom_type.isin(["Polygon"])
-    n_nonpoly = int(nonpoly_mask.sum())
-    if n_nonpoly:
-        logger.warning(
-            "Dropped %d row(s) with invalid or non-Polygon geometry, after "
-            "multi-part explosion and buffer(0) repair attempts.",
-            n_nonpoly,
-        )
-    gdf = gdf[~nonpoly_mask].reset_index(drop=True)
-
-    return gdf
+    n_before = len(gdf)
+    gdf = gdf.explode(index_parts=False)
+    if len(gdf) > n_before:
+        logger.info("Split multi-part geometries into %d single polygons.", len(gdf) - n_before)
+    keep = gdf.geometry.geom_type.isin(["Polygon", "MultiPolygon"]) & ~gdf.geometry.is_empty
+    if int((~keep).sum()):
+        logger.warning("Dropped %d part(s) that are not polygons after repair.", int((~keep).sum()))
+    gdf = gdf[keep].reset_index(drop=True)
+    return gdf.to_crs(input_crs) if work_crs != input_crs else gdf
 
 
 def _drop_rows_with_missing_features(
@@ -221,22 +243,95 @@ def ensure_feature_columns(
     return gdf
 
 
+# extension -> GDAL drivers that can read it, first available wins.
+VECTOR_FORMATS: dict[str, tuple[str, ...]] = {
+    ".gpkg": ("GPKG",),
+    ".geojson": ("GeoJSON",),
+    ".json": ("GeoJSON",),
+    ".geojsonl": ("GeoJSONSeq",),
+    ".geojsons": ("GeoJSONSeq",),
+    ".ndjson": ("GeoJSONSeq",),
+    ".shp": ("ESRI Shapefile",),
+    ".zip": ("ESRI Shapefile",),
+    ".kml": ("LIBKML", "KML"),
+    ".kmz": ("LIBKML",),
+    ".gml": ("GML",),
+    ".fgb": ("FlatGeobuf",),
+    ".gdb": ("OpenFileGDB",),
+    ".tab": ("MapInfo File",),
+    ".mif": ("MapInfo File",),
+    ".dxf": ("DXF",),
+}
+PARQUET_FORMATS = (".parquet", ".geoparquet")
+SUPPORTED_EXTENSIONS = sorted([*VECTOR_FORMATS, *PARQUET_FORMATS, ".csv"])
+
+_WKT_COLUMNS = ("geometry", "wkt", "geom", "the_geom")
+_LON_LAT_COLUMNS = (("lon", "lat"), ("lng", "lat"), ("longitude", "latitude"), ("x", "y"))
+
+
+def _require_driver(name_options: tuple[str, ...], path: Path) -> None:
+    """Raise DatasetError if none of the GDAL drivers is available for reading."""
+    import pyogrio
+
+    try:  # fiona needs KML switched on by hand, pyogrio does not
+        import fiona
+
+        fiona.drvsupport.supported_drivers["KML"] = "rw"
+    except Exception:  # noqa: BLE001 - fiona is optional
+        pass
+    drivers = pyogrio.list_drivers(read=True)
+    if not any(d in drivers for d in name_options):
+        raise DatasetError(
+            f"Cannot read {path.name}: the installed GDAL has no {' or '.join(name_options)} driver."
+        )
+
+
+def _csv_to_frame(path: Path) -> gpd.GeoDataFrame | pd.DataFrame:
+    """Read a CSV. Build point or WKT geometry (EPSG:4326) when the columns exist."""
+    df = pd.read_csv(path)
+    lower = {c.lower(): c for c in df.columns}
+    for name in _WKT_COLUMNS:
+        col = lower.get(name)
+        if col is not None and (df[col].dtype == object or pd.api.types.is_string_dtype(df[col])) and df[col].dropna().astype(str).str.match(
+            r"^\s*[A-Za-z]+\s*[ZM]?\s*\(").all():
+            logger.info("%s: reading column '%s' as WKT in EPSG:4326.", path.name, col)
+            geometry = gpd.GeoSeries.from_wkt(df[col], crs="EPSG:4326")
+            return gpd.GeoDataFrame(df.drop(columns=[col]), geometry=geometry, crs="EPSG:4326")
+    for lon, lat in _LON_LAT_COLUMNS:
+        if lon in lower and lat in lower:
+            logger.info("%s: building points from '%s' and '%s' in EPSG:4326.", path.name, lower[lon], lower[lat])
+            return gpd.GeoDataFrame(
+                df, geometry=gpd.points_from_xy(df[lower[lon]], df[lower[lat]]), crs="EPSG:4326",
+            )
+    return df
+
+
 def _load_one_tabular_file(path: str | Path) -> gpd.GeoDataFrame | pd.DataFrame:
-    """Load a single ``.gpkg`` or ``.csv`` file.
+    """Load one dataset file.
+
+    Reads GeoPackage, GeoJSON, GeoJSONSeq, Shapefile (also zipped), GeoParquet,
+    KML/KMZ, GML, FlatGeobuf, FileGDB, MapInfo, DXF and CSV (with WKT or lon/lat
+    columns). A CSV without geometry gives a plain DataFrame.
 
     Raises:
         FileNotFoundError: If the file does not exist.
-        DatasetError: If the extension is not supported.
+        DatasetError: If the extension is not supported or the GDAL driver is missing.
     """
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"Dataset file not found: {p}")
     suffix = p.suffix.lower()
-    if suffix == ".gpkg":
-        return gpd.read_file(p)
     if suffix == ".csv":
-        return pd.read_csv(p)
-    raise DatasetError(f"Unsupported dataset file extension '{suffix}' ({p}).")
+        return _csv_to_frame(p)
+    if suffix in PARQUET_FORMATS:
+        return gpd.read_parquet(p)
+    if suffix in VECTOR_FORMATS:
+        _require_driver(VECTOR_FORMATS[suffix], p)
+        return gpd.read_file(f"zip://{p}" if suffix == ".zip" else p)
+    raise DatasetError(
+        f"Unsupported dataset file extension '{suffix}' ({p}). "
+        f"Supported extensions: {', '.join(SUPPORTED_EXTENSIONS)}."
+    )
 
 
 def load_tabular_source(
@@ -248,7 +343,11 @@ def load_tabular_source(
 ) -> gpd.GeoDataFrame | pd.DataFrame:
     """Load one or more dataset files and concatenate them into a single frame.
 
-    GeoPackage files get cleaned geometries, block IDs (unless present) and any
+    Provide one separate file per city or area. Each file is cleaned in its own
+    metric CRS. A file spanning more than one UTM zone gets a warning and is
+    processed in its majority zone (see ``dataset_prep.crs``).
+
+    Files with geometry (any supported vector format) get cleaned geometries, block IDs (unless present) and any
     missing feature columns. They are reprojected to the CRS of the first
     file. Every row is tagged with its source file stem in a ``dataset``
     column, unless that column already exists.
@@ -276,8 +375,14 @@ def load_tabular_source(
     target_crs = None
     for raw_path in paths:
         frame = _load_one_tabular_file(raw_path)
-        if Path(raw_path).suffix.lower() == ".gpkg":
-            frame = clean_geometries(frame)
+        # The row number of the file is the only internal id. User id columns
+        # (id, fid, gid, objectid, block_id...) may repeat or be wrong, so they are
+        # kept as ordinary attributes and never used to join or align rows.
+        if ROW_ID_COLUMN not in frame.columns:
+            frame = frame.copy()
+            frame[ROW_ID_COLUMN] = range(len(frame))
+        if isinstance(frame, gpd.GeoDataFrame):
+            frame = clean_geometries(frame, source=str(raw_path))
             if "block_id" not in frame.columns:
                 # Before any row is dropped: blocks need every footprint.
                 frame = add_block_ids(frame, prefix=f"{Path(raw_path).stem}_")
@@ -331,7 +436,7 @@ def save_tabular(data: gpd.GeoDataFrame | pd.DataFrame, path_without_ext: str | 
     path_without_ext.parent.mkdir(parents=True, exist_ok=True)
     if "geometry" in data.columns:
         out_path = path_without_ext.with_suffix(".gpkg")
-        gpd.GeoDataFrame(data).to_file(out_path, driver="GPKG")
+        gpd.GeoDataFrame(rename_fid_column(data)).to_file(out_path, driver="GPKG")
     else:
         out_path = path_without_ext.with_suffix(".csv")
         pd.DataFrame(data).to_csv(out_path, index=False)

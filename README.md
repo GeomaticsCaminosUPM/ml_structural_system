@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/assets/banner.png" alt="ml_structural_system: predict the structural system of buildings from footprints and low-cost attributes" width="100%"></p>
+<p align="center"><img src="docs/assets/banner.jpg" alt="ml_structural_system: predict the structural system of buildings from footprints and low-cost attributes" width="100%"></p>
 
 <p align="center">
   <a href="LICENSE"><img alt="License: EUPL-1.2" src="https://img.shields.io/badge/license-EUPL--1.2-111?style=flat-square"></a>
@@ -18,10 +18,27 @@ The library is used in the paper *Scaling sparse field surveys of building struc
 1. **Split**: computes missing footprint features with [footprint_attributes](https://github.com/GeomaticsCaminosUPM/footprint_attributes), groups touching buildings into blocks, maps survey codes to classes and splits the labeled buildings into training, validation and test sets made of whole blocks.
 2. **Train**: five models (logistic regression, balanced random forest, histogram gradient boosting, XGBoost, CatBoost). Each one gets a cross-validated search over hyperparameters and imbalance strategies (class weights, Synthetic Minority Over-sampling Technique (SMOTE), SMOTE followed by Tomek-link cleaning), then class-probability divisors tuned on the validation set to maximize macro F1.
 3. **Test and assess**: macro F1, accuracy, Cohen's κ and the True Skill Statistic on the test set, agreement between models, bootstrap confidence intervals and feature importance.
-4. **Predict**: applies the trained models to any buildings, surveyed or not.
+4. **Predict**: applies the trained models to any buildings, surveyed or not (`mlss predict`).
 5. **Check labels** (optional): flags surveyed buildings that the models contradict, on an interactive map for review.
 
 XGBoost and CatBoost train on the GPU when CUDA is available. Their standard wheels already include GPU support on Linux and Windows.
+
+Without a GPU, 3 models with about 7000 surveyed buildings take around 45 minutes (XGBoost alone runs 160 CV fits). `mlss train --fast` uses 3 CV folds and at most 4 grid points per strategy, which is much quicker but can pick different hyperparameters. The default is unchanged. `--quiet` hides progress bars, and they are off by default when output is not a terminal.
+
+## Data
+
+Buildings can come from GeoPackage, GeoJSON, Shapefile (also zipped), GeoParquet, KML/KMZ, GML, FlatGeobuf, FileGDB, MapInfo, DXF or CSV (WKT or lon/lat). Geometries are repaired in metres (each file in its own metric CRS or UTM zone) and returned in the input CRS. Give one separate file per city (or area): a file whose buildings span more than one UTM zone gets a warning and is processed in the zone with most buildings, since distances and areas are computed in one local UTM CRS per file and are less accurate far from its central meridian. Six modes build the splits: separate train, test and validation files (A), train and test files only (B), one file split by fractions (C), a train file with test or validation rows taken from it (D), prediction of the unlabelled rows of the same files (E) and prediction on a new file (F). `test_size: 0` and `val_size: 0` both work. See [Data modes](docs/guide/data-modes.md) for a config per mode.
+
+```yaml
+preprocessing:
+  data:
+    source: buildings.gpkg
+    train_size: 70
+    val_size: 15
+    test_size: 15
+```
+
+Training and prediction must use the same footprint_attributes version.
 
 ## Installation
 

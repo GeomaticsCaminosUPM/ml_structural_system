@@ -197,6 +197,11 @@ class ExperimentConfig:
     random_state: int = 42
     n_splits: int = 5
 
+    # Fast mode: 3 CV folds and at most 4 grid points per strategy. The default
+    # (False) runs the full search. Set with ``fast: true`` in config.yaml or
+    # ``--fast`` on the command line.
+    fast: bool = False
+
     # Optional raw GPKGs (with geometry), used by the report's prediction
     # map. None unless set via dataset.train_gpkg / dataset.test_gpkg.
     train_gpkg: Path | None = None
@@ -247,6 +252,37 @@ class ExperimentConfig:
     # the optional per-group test breakdown when test_gpkg is configured.
     group_columns: list[str] = field(default_factory=list)
 
+    # Opt-in probability and search options. Defaults keep the historical behavior.
+    # imbalance_strategies: None keeps each model's own list. Otherwise a list of
+    #   none | class_weight | smote | smote_tomek | cost_sensitive.
+    # selection_objective: what ranks the hyperparameter and strategy search.
+    # cv_group_by: "none", "spatial_cell" or a column of train_gpkg. Grouped folds.
+    # divisor_fit_on: where the class divisors are fitted, "validation" or "out_of_fold".
+    # calibration_method: none | temperature | temperature_bias | vector | auto.
+    # reliability: write reliability metrics in the test stage.
+    # predict_uncertainty: add entropy and margin columns in predict.
+    imbalance_strategies: list[str] | None = None
+    selection_objective: Literal["macro_f1", "log_loss"] = "macro_f1"
+    cv_group_by: str = "none"
+    cv_cell_size: float = 500.0
+    divisor_fit_on: Literal["validation", "out_of_fold"] = "validation"
+    decision_rule_enabled: bool = True
+    calibration_method: str = "none"
+    reliability: bool = False
+    predict_uncertainty: bool = False
+    # search_mode: "full" (every strategy at every grid point) or "two_stage"
+    #   (strategies at one default point, then the grid for the winner).
+    # search_default_point: "paper" (built-in per-model points), "middle" (middle grid point)
+    #   or {model: {param: value}}, used by two_stage.
+    # imbalance_per_model: optional {model: [strategies]}, wins over imbalance_strategies.
+    # predict_probabilities: add one probability column per class in predict.
+    # predict_priors: optional class prior correction settings for predict (see priors.py).
+    search_mode: Literal["full", "two_stage"] = "full"
+    search_default_point: str | dict[str, dict] = "paper"
+    imbalance_per_model: dict[str, list[str]] | None = None
+    predict_probabilities: bool = False
+    predict_priors: dict | None = None
+
     # Cached at load time so every pipeline doesn't re-read the CSV to know
     # how many classes there are (XGBoost's num_class needs this up front),
     # and so train/test always share the exact same string->int mapping.
@@ -254,6 +290,43 @@ class ExperimentConfig:
     _class_names: list[str] | None = field(default=None, init=False, repr=False)
     _label_mapping: dict[str, int] | None = field(default=None, init=False, repr=False)
     _label_mapping_loaded: bool = field(default=False, init=False, repr=False)
+
+    @property
+    def selection_metric(self) -> tuple[str, bool]:
+        """Return the MLflow metric that ranks the search and whether lower is better."""
+        if self.selection_objective == "log_loss":
+            return "mean_log_loss", True
+        return "mean_f1_macro", False
+
+    def cv_groups(self) -> "np.ndarray | None":
+        """Return one group id per training row for grouped folds, or None.
+
+        Groups come from ``train_gpkg``, which must have the same rows as the
+        training split.
+
+        Raises:
+            ConfigError: If ``train_gpkg`` is missing, has a different row
+                count, or lacks the group column.
+        """
+        if self.cv_group_by == "none":
+            return None
+        if self.train_gpkg is None:
+            raise ConfigError("cv.group_by needs dataset.train_gpkg, which holds the geometry and columns.")
+        import geopandas as gpd
+
+        from .groups import spatial_cell_groups
+
+        gdf = gpd.read_file(self.train_gpkg)
+        n_rows = len(pd.read_csv(self.train_path, usecols=[self.label]))
+        if len(gdf) != n_rows:
+            raise ConfigError(
+                f"train_gpkg has {len(gdf)} rows but the training CSV has {n_rows}. Grouped folds need the same rows."
+            )
+        if self.cv_group_by == "spatial_cell":
+            return spatial_cell_groups(gdf, self.cv_cell_size)
+        if self.cv_group_by not in gdf.columns:
+            raise ConfigError(f"cv.group_by column {self.cv_group_by!r} is not in {self.train_gpkg}.")
+        return gdf[self.cv_group_by].astype(str).to_numpy()
 
     @property
     def num_classes(self) -> int | None:
@@ -325,6 +398,13 @@ class ExperimentConfig:
         lm = self.label_map
         n = len(self.class_names) if self.class_names else 0
         return [lm.get(i, str(i)) for i in range(n)]
+
+    def has_test_data(self) -> bool:
+        """Return True if the preprocessed test split has at least one row.
+
+        An empty test split comes from ``test_size: 0``. Evaluation is skipped then.
+        """
+        return len(pd.read_csv(self.test_path, usecols=[self.label])) > 0
 
     def load_data(self, split: Literal["train", "test", "val"]) -> tuple[pd.DataFrame, pd.Series]:
         """Load a data split's features and labels, normalizing labels to integers.
@@ -446,7 +526,9 @@ def load_config(config_path: str | Path) -> ExperimentConfig:
         raise ConfigError("models.enabled must list at least one model name.")
 
     # Fail fast on a typo'd model name instead of discovering it mid-run.
-    from .models.registry import MODEL_REGISTRY  # local import: avoids a cycle with models/base.py
+    from .models.registry import (
+        MODEL_REGISTRY,  # local import: avoids a cycle with models/base.py
+    )
 
     unknown = set(enabled_models) - set(MODEL_REGISTRY)
     if unknown:
@@ -501,7 +583,81 @@ def load_config(config_path: str | Path) -> ExperimentConfig:
             label_replacements=dict(label_replacements_raw) if label_replacements_raw else None,
         )
 
+    imbalance_raw = raw.get("imbalance") or {}
+    strategies = imbalance_raw.get("strategies")
+    if strategies is not None:
+        strategies = ["baseline" if str(x) == "none" else str(x) for x in strategies]
+        bad = set(strategies) - {"baseline", "class_weight", "smote", "smote_tomek", "cost_sensitive"}
+        if bad or not strategies:
+            raise ConfigError(
+                f"imbalance.strategies must be a non-empty list of none, class_weight, smote, smote_tomek, "
+                f"cost_sensitive (got {sorted(bad) or strategies})."
+            )
+        if "cost_sensitive" in strategies and not cost_matrix_raw:
+            raise ConfigError("imbalance.strategies: cost_sensitive requires a cost_matrix section.")
+    valid_strategies = {"baseline", "class_weight", "smote", "smote_tomek", "cost_sensitive"}
+    per_model_raw = imbalance_raw.get("per_model")
+    per_model = None
+    if per_model_raw:
+        per_model = {}
+        for model_name, names in per_model_raw.items():
+            names = ["baseline" if str(x) == "none" else str(x) for x in (names or [])]
+            if not names or set(names) - valid_strategies:
+                raise ConfigError(f"imbalance.per_model.{model_name} must be a non-empty list of strategies.")
+            if "cost_sensitive" in names and not cost_matrix_raw:
+                raise ConfigError("imbalance.per_model: cost_sensitive requires a cost_matrix section.")
+            per_model[str(model_name)] = names
+    search_raw = raw.get("search") or {}
+    search_mode = search_raw.get("mode", "full")
+    if search_mode not in ("full", "two_stage"):
+        raise ConfigError(f"search.mode must be 'full' or 'two_stage' (got {search_mode!r}).")
+    default_point = search_raw.get("default_point", "paper")
+    if isinstance(default_point, str):
+        if default_point not in ("paper", "middle"):
+            raise ConfigError("search.default_point must be 'paper', 'middle' or a dict per model.")
+    elif not isinstance(default_point, dict):
+        raise ConfigError("search.default_point must be 'paper', 'middle' or a dict per model.")
+    predict_raw = dict(raw.get("predict") or {})
+    priors_raw = predict_raw.get("priors")
+    if priors_raw:
+        priors_raw = dict(priors_raw)
+        if isinstance(priors_raw.get("polygons"), str):
+            priors_raw["polygons"] = str(resolve(priors_raw["polygons"]))
+    selection_objective = raw.get("selection_objective", "macro_f1")
+    if selection_objective not in ("macro_f1", "log_loss"):
+        raise ConfigError(f"selection_objective must be 'macro_f1' or 'log_loss' (got {selection_objective!r}).")
+    cv_raw = raw.get("cv") or {}
+    group_by = str(cv_raw.get("group_by") or "none")
+    cell_size = float(cv_raw.get("cell_size", 500))
+    if cell_size <= 0:
+        raise ConfigError("cv.cell_size must be positive.")
+    rule_raw = raw.get("decision_rule") or {}
+    fit_on = rule_raw.get("fit_on", "validation")
+    if fit_on not in ("validation", "out_of_fold"):
+        raise ConfigError(f"decision_rule.fit_on must be 'validation' or 'out_of_fold' (got {fit_on!r}).")
+    cal_raw = raw.get("probability_calibration") or {}
+    cal_method = str(cal_raw.get("method", "none"))
+    if cal_method not in ("none", "temperature", "temperature_bias", "vector", "auto"):
+        raise ConfigError(
+            "probability_calibration.method must be none, temperature, temperature_bias, vector or auto "
+            f"(got {cal_method!r})."
+        )
+
     return ExperimentConfig(
+        imbalance_strategies=strategies,
+        selection_objective=selection_objective,
+        cv_group_by=group_by,
+        cv_cell_size=cell_size,
+        divisor_fit_on=fit_on,
+        decision_rule_enabled=bool(rule_raw.get("enabled", True)),
+        calibration_method=cal_method,
+        reliability=bool((raw.get("evaluation") or {}).get("reliability", False)),
+        predict_uncertainty=bool(predict_raw.get("uncertainty", False)),
+        predict_probabilities=bool(predict_raw.get("probabilities", False)),
+        predict_priors=priors_raw or None,
+        search_mode=search_mode,
+        search_default_point=default_point,
+        imbalance_per_model=per_model,
         config_dir=config_dir,
         train_path=train_path,
         test_path=test_path,
@@ -513,6 +669,7 @@ def load_config(config_path: str | Path) -> ExperimentConfig:
         label=label,
         random_state=raw.get("random_state", 42),
         n_splits=n_splits,
+        fast=bool(raw.get("fast", False)),
         mlflow_tracking_uri=mlflow_cfg.get("tracking_uri", f"sqlite:///{mlflow_db_path}"),
         experiment_cv=mlflow_cfg.get("experiment_cv", "multiclass_model_selection"),
         experiment_final=mlflow_cfg.get("experiment_final", "final_evaluation"),

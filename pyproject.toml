@@ -22,8 +22,8 @@ dependencies = [
     "geopandas>=1.0",
     "tqdm>=4.66",
     "matplotlib>=3.9",
-    # Not on PyPI yet: installed straight from GitHub at a fixed release tag.
-    "footprint-attributes @ git+https://github.com/GeomaticsCaminosUPM/footprint_attributes@v1.1.1",
+    # Not on PyPI yet. Installed from GitHub at the only existing release tag (v1.0.0).
+    "footprint-attributes @ git+https://github.com/GeomaticsCaminosUPM/footprint_attributes@v1.0.0",
 ]
 
 [project.optional-dependencies]

@@ -301,7 +301,9 @@ def preprocess_split(
         if val_df is not None:
             val_df = val_df[keep]
 
-    drop_cols = [c for c in cfg.ignore_features if c in train_df.columns]
+    drop_cols = [
+        c for c in [*cfg.ignore_features, "row_id_original", "fid_original"] if c in train_df.columns
+    ]
     train_features = train_df.drop(columns=drop_cols, errors="ignore")
     test_features = test_df.drop(columns=drop_cols, errors="ignore")
     val_features = val_df.drop(columns=drop_cols, errors="ignore") if val_df is not None else None
@@ -317,7 +319,10 @@ def preprocess_split(
     y_test = label_encoder.transform(test_features[cfg.label])
 
     X_train = preprocessor.fit_transform(X_train_df)
-    X_test = preprocessor.transform(X_test_df)
+    if len(X_test_df):
+        X_test = preprocessor.transform(X_test_df)
+    else:  # test_size 0: scikit-learn transformers reject empty input
+        X_test = np.empty((0, X_train.shape[1]))
 
     X_val = y_val = None
     if val_features is not None:

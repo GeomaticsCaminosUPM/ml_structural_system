@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import geopandas as gpd
 
+from .crs import metric_crs
+
 
 def compute_missing_columns(gdf: gpd.GeoDataFrame, missing_columns: list[str]) -> gpd.GeoDataFrame:
     """Compute ``missing_columns`` on ``gdf`` with ``footprint_attributes.run()``.
 
-    Geographic data is reprojected to a local Universal Transverse Mercator (UTM)
-    CRS for the computation and back to its original CRS afterwards.
+    Data that is not in a metric projected CRS is reprojected to the UTM zone of
+    this file for the computation and back to its original CRS afterwards.
 
     Args:
         gdf: Building footprints.
@@ -22,8 +24,10 @@ def compute_missing_columns(gdf: gpd.GeoDataFrame, missing_columns: list[str]) -
 
     original_crs = gdf.crs
     working = gdf
-    if original_crs is not None and original_crs.is_geographic:
-        working = gdf.to_crs(gdf.estimate_utm_crs())
+    if original_crs is not None:
+        work_crs = metric_crs(gdf)
+        if work_crs != original_crs:
+            working = gdf.to_crs(work_crs)
 
     result = footprint_attributes.run(working, config={"columns": missing_columns})
 

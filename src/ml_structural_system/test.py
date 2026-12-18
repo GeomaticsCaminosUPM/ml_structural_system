@@ -54,6 +54,12 @@ def run(cfg: ExperimentConfig) -> list[ModelTestResult]:
     """
     results: list[ModelTestResult] = []
 
+    if not cfg.has_test_data():
+        logger.warning(
+            "No test data (test_size is 0): skipping evaluation. Models can still predict new buildings."
+        )
+        return [ModelTestResult(name, status="skipped") for name in cfg.enabled_models]
+
     for model_name in cfg.enabled_models:
         work_dir = cfg.models_dir / model_name
         model_path = work_dir / f"model_final_{model_name}.pkl"

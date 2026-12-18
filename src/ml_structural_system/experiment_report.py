@@ -73,6 +73,8 @@ def run(cfg: ExperimentConfig, output_dir: str | Path, *, final_only: bool = Fal
     gen_rows: list[dict] = []
     consensus: pd.Series | None = None
     try:
+        if not cfg.has_test_data():
+            raise _NoTestData
         x_test, y_test = cfg.load_data(split="test")
         assess_result = assess.run(cfg, x_test, y_test, explain=True, log_to_mlflow=True)
 
@@ -94,6 +96,8 @@ def run(cfg: ExperimentConfig, output_dir: str | Path, *, final_only: bool = Fal
         if assess_result.explainability is not None:
             consensus = assess_result.explainability.consensus_ranking.rename("mean_rank")
             consensus.to_csv(output_dir / "feature_importance.csv")
+    except _NoTestData:
+        logger.warning("No test data (test_size is 0): skipping the assessment.")
     except Exception:  # noqa: BLE001
         logger.warning("Assessment / explainability step failed.", exc_info=True)
 
@@ -105,6 +109,10 @@ def run(cfg: ExperimentConfig, output_dir: str | Path, *, final_only: bool = Fal
         assess_result=assess_result,
         output_dir=output_dir,
     )
+
+
+class _NoTestData(Exception):
+    """Raised internally when the test split is empty."""
 
 
 def _write_summary(
@@ -134,7 +142,8 @@ def _write_summary(
                 f"kappa={kappa:.4f}  tss={tss:.4f}"
             )
         else:
-            lines.append(f"{result.model_name:<20} {result.status}")
+            note = " (no test data, test_size is 0)" if result.status == "skipped" else ""
+            lines.append(f"{result.model_name:<20} {result.status}{note}")
 
     if assess_result is not None:
         ga = assess_result.global_agreement

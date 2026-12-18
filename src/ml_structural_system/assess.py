@@ -354,7 +354,8 @@ def _get_cv_stats(
     Returns ``(None, None)`` if MLflow is unavailable or has no runs.
     """
     try:
-        run = get_best_run(cfg.experiment_cv, model_name)
+        metric, ascending = cfg.selection_metric
+        run = get_best_run(cfg.experiment_cv, model_name, metric, ascending)
         return float(run["metrics.mean_f1_macro"]), float(run["metrics.std_f1_macro"])
     except Exception:  # noqa: BLE001, MLflow unavailable or no runs: degrade gracefully
         return None, None

@@ -37,7 +37,10 @@ class PreprocessingConfig:
         source: Path or paths of a single pool that is split automatically.
         train_source: Path or paths of a pre-split train set.
         test_source: Path or paths of a pre-split test set.
-        test_size: Fraction of rows held out as test in single-source mode.
+        val_source: Path or paths of a separate validation set.
+        train_size: Optional train fraction. With it, train, validation and
+            test sizes must add up to 1.
+        test_size: Fraction of rows held out as test when no test_source is set.
         val_size: Fraction of rows held out as validation, or ``None`` for no
             validation split.
         code_type: Country year table for ``code_quality``, either one key for
@@ -73,6 +76,14 @@ class PreprocessingConfig:
     train_source: Any = None
     test_source: Any = None
     test_size: float = DEFAULT_TEST_SIZE
+    # Optional extras of the data modes, see dataset_prep.modes. ``val_source`` is
+    # a separate validation file. ``train_size`` is only used to check that
+    # the three fractions add up to 1. The ``*_given`` flags tell whether the
+    # user wrote the size in the config, as test_size has a default.
+    val_source: Any = None
+    train_size: float | None = None
+    test_size_given: bool = False
+    val_size_given: bool = False
     # Fraction of rows set aside as a val split, in addition to test. None
     # (the default) keeps the historical train/test-only behavior. When set,
     # splitting always happens per source-dataset (see io.load_tabular_source's
@@ -150,6 +161,16 @@ def _resolve_seed(seed: Any) -> int:
     return DEFAULT_SEED
 
 
+def _fraction(value: Any, name: str) -> float:
+    """Return a size as a fraction. Values above 1 are read as percentages."""
+    x = float(value)
+    if x > 1:
+        x /= 100.0
+    if not 0 <= x <= 1:
+        raise ConfigError(f"preprocessing.data.{name} must be between 0 and 1 (or 0 and 100 as a percentage), got {value}.")
+    return x
+
+
 def load_preprocessing_config(config_path: str | Path | None = None) -> PreprocessingConfig:
     """Load and validate the ``preprocessing:`` section of ``config.yaml``.
 
@@ -210,8 +231,12 @@ def load_preprocessing_config(config_path: str | Path | None = None) -> Preproce
         source=data_cfg.get("source"),
         train_source=data_cfg.get("train_source"),
         test_source=data_cfg.get("test_source"),
-        test_size=float(data_cfg.get("test_size", DEFAULT_TEST_SIZE)),
-        val_size=float(data_cfg["val_size"]) if data_cfg.get("val_size") is not None else None,
+        val_source=data_cfg.get("val_source"),
+        train_size=_fraction(data_cfg["train_size"], "train_size") if data_cfg.get("train_size") is not None else None,
+        test_size=_fraction(data_cfg.get("test_size", DEFAULT_TEST_SIZE), "test_size"),
+        val_size=_fraction(data_cfg["val_size"], "val_size") if data_cfg.get("val_size") is not None else None,
+        test_size_given=data_cfg.get("test_size") is not None,
+        val_size_given=data_cfg.get("val_size") is not None,
         code_type=data_cfg.get("code_type"),
         min_class_fraction=float(section.get("min_class_fraction", DEFAULT_MIN_CLASS_FRACTION)),
         min_class_size_per_split=int(section.get("min_class_size_per_split", 0)),

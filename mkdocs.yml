@@ -104,6 +104,7 @@ nav:
       - Quickstart: getting-started/quickstart.md
   - User guide:
       - Preparing data: guide/data.md
+      - Data modes: guide/data-modes.md
       - Configuration: guide/configuration.md
       - Command line: guide/cli.md
       - Output files: guide/outputs.md

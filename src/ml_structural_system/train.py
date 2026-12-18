@@ -97,12 +97,14 @@ def _log_strategy_summary(cfg: ExperimentConfig, results: list[ModelRunResult]) 
     logger.info("=== CV Strategy Summary ===")
     for result in completed:
         try:
-            best = get_best_run(cfg.experiment_cv, result.model_name)
+            metric, ascending = cfg.selection_metric
+            best = get_best_run(cfg.experiment_cv, result.model_name, metric, ascending)
             strategy = best.get("params.strategy", "?")
             cv_f1 = best.get("metrics.mean_f1_macro", float("nan"))
+            cv_loss = best.get("metrics.mean_log_loss", float("nan"))
             logger.info(
-                "  %-20s best strategy: %-15s CV macro_f1=%.4f",
-                result.model_name, strategy, cv_f1,
+                "  %-20s best strategy: %-15s CV macro_f1=%.4f log_loss=%.4f",
+                result.model_name, strategy, cv_f1, cv_loss,
             )
         except Exception:  # noqa: BLE001
             logger.info("  %-20s (could not retrieve best strategy from MLflow)", result.model_name)
